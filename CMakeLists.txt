@@ -16,7 +16,16 @@ add_executable(npsat npsat.cc)
 target_include_directories(npsat PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/myheaders ${Boost_INCLUDE_DIRS})
 deal_ii_setup_target(npsat)
 target_link_libraries(npsat ${Boost_LIBRARIES})
-# deal.II 9.3 headers require C++14. Keep GCC 5 as the deployment target;
-# target properties survive deal.II's initialization of cached compiler flags.
+
+# Keep the deployment baseline at C++14/GCC 5.5. Some binary deal.II 9.3
+# packages (including Ubuntu's) were configured with C++17 and expose C++17
+# standard-library types from their public headers. Such a package must be
+# consumed in the same language mode, but this does not raise NPSAT's source or
+# cluster requirement to C++17.
+set(NPSAT_CXX_STANDARD 14)
+if(DEAL_II_WITH_CXX17)
+  set(NPSAT_CXX_STANDARD 17)
+endif()
+message(STATUS "Using C++${NPSAT_CXX_STANDARD} to match this deal.II installation")
 set_target_properties(npsat PROPERTIES
-  CXX_STANDARD 14 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+  CXX_STANDARD ${NPSAT_CXX_STANDARD} CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
