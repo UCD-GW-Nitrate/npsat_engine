@@ -143,3 +143,5 @@
 !/examples/interpolation_v2/
 !/examples/shared_flow/
 /examples/shared_flow/output/
+
+!/AGENTS.md

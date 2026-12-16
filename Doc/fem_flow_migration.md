@@ -5,6 +5,12 @@ Status: steps 0 and 1 implemented, 2026-11-19; local verification is recorded in
 The user approved C++14 instead of strict C++11 after the dependency audit below.
 Flow assembly and tracing algorithms are unchanged.
 
+## Current work — 2026-12-16
+
+Use the native Ubuntu WSL checkout at `/home/giorgk/projects/npsat_engine`
+on `fem-flow-migration`. Earlier Docker and branch notes are historical.
+See [the change log](CHANGELOG.md) and section 2.1 for the next implementation.
+
 ## Baselines and scope
 
 - Working branch: `codex/fem-flow-migration`.
@@ -375,8 +381,9 @@ well intersection, full physical budget closure or output writability.
 image and the `npsat-step0-validation` container with its installed
 Boost.Program_options package: GCC 9.3, CMake 3.16.3, Open MPI 4.0.3, Boost 1.71,
 Trilinos 12.14.1 and p4est 2.2. The reference-reader build mounted v2 read-only.
-The full current result and final log locations are recorded below after the
-verification run; use those rather than intermediate debugging artifacts.
+Native WSL verification on 2026-12-16 passed 3 CTest cases and 37
+integration checks including the two-rank overflow rejection. See
+[the change log](CHANGELOG.md) for artifacts and scope.
 
 **Reproduce and resume.** From the repository root:
 
@@ -417,6 +424,34 @@ Introduce explicit boundary classification and overlap rules. Retain recharge an
 Compute prescribed inflows, GHB exchange and Dirichlet reactions using the original discrete equations, before Dirichlet row replacement/condensation obscures reactions. Include hanging-node constraint transformations. This accounting becomes the MNW verification foundation.
 
 Acceptance: constant-head zero-flow, linear-head Dirichlet, prescribed-flux balance and analytic one-dimensional GHB cases; signs, boundary area and MPI partition invariance checked. Explain pure-Neumann compatibility and nullspace handling; reject incompatible net flux instead of regularizing silently.
+
+#### 2.1 Implementation plan — 2026-12-16
+
+1. **Start with a fixed box and boundary input tests.** Adapt the pinned v2
+   GHB geometry and head/leakance masters in `myheaders/BC/`. Extend
+   `flow_options.h` and `user_input.h` validation. Preserve BOT and
+   BOUNDARY_LINE. Test both stress columns, one-column constants, missing
+   files and invalid conductance. Keep unsupported solves blocked until
+   the corresponding assembly is available.
+2. **Classify faces once per mesh state.** Coordinate assignment in `npsat.h`
+   after Dirichlet tagging resets IDs. Preserve geometric top/bottom identity.
+   Reject conflicting assignments with IDs and location. Specify when recharge
+   and streams can share a face. Rebuild matches after movement or refinement.
+3. **Assemble in steady_state.h.** Integrate on owned exterior faces using
+   physical face area. Add inward Neumann flux times the test function to
+   the RHS. Add the GHB matrix and load from the numerical contract above.
+   Diagnose unanchored domains and incompatible net flux before CG.
+4. **Recover the budget after each solve.** Compute Dirichlet reactions from
+   the original discrete residual with hanging-node constraints applied.
+   Include wells and streams assembled separately. Reduce owned contributions
+   once and report signed boundary totals and absolute and normalized imbalance.
+5. **Verify before MNW.** Add `examples/boundary_flow/` and a portable driver
+   in `tests/`. For a vertical column with base head h0, height L, conductivity
+   K and top GHB, expect inward flux density (h_ext-h0)/(1/c+L/K) for c>0
+   and head h0+g*z/K with g the inward flux. Check both directions, c=0,
+   equal heads, prescribed flux, conflicting boundaries and a moving mesh.
+   Compare heads, integrated flows and reactions on one and two MPI ranks.
+   Record tolerances and results in section 2.2 and the change log.
 
 ### 3. MNW FEM coupling and legacy comparison
 
