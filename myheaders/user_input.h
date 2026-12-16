@@ -1,4 +1,6 @@
 #ifndef USER_INPUT_H
+#include "BC/ghb_bc.h"
+#include "neumann_boundary.h"
 #define USER_INPUT_H
 
 // see https://stackoverflow.com/questions/35007134/c-boost-undefined-reference-to-boostfilesystemdetailcopy-file
@@ -930,6 +932,8 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
     prm.enter_subsection("D. Boundary Conditions ==============================");
     {
         AQprop.dirichlet_file_names = prm.get("a Dirichlet file name");
+        AQprop.ghb_file_name = "";
+        AQprop.neumann_file_name = prm.get("d Neumann Conditions");
     }
     prm.leave_subsection ();
 
@@ -1022,14 +1026,6 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
             well_file = input_dir + well_file;
             AQprop.have_wells = AQprop.wells.read_wells(well_file);
 
-        }
-
-        // Read Neumann Conditions file
-        std::string neumann_file = prm.get("d Neumann Conditions");
-        if (neumann_file != ""){
-            neumann_file = input_dir + neumann_file;
-            AQprop.have_neumann = AQprop.NeumanBoundaries.getData(neumann_file, input_dir, MPI_COMM_WORLD);
-            AssertThrow(AQprop.have_neumann, ExcMessage("Could not read Neumann data"));
         }
 
         AQprop.solver_param.rch_multiplier = prm.get_double("e Recharge multiplier");
@@ -1183,18 +1179,30 @@ bool CL_arguments<dim>::read_ini_file(AquiferProperties<dim>& aq) {
                         options.value<std::string>("FEM.WellModel") == "legacy",
                         "MNW assembly is milestone 3. Use FEM.WellModel=legacy explicitly for comparison.");
     if (!read_options(aq, options)) throw std::runtime_error("Invalid flow configuration");
+    aq.ghb_file_name = options.value<std::string>("BC.GHB");
+    aq.neumann_file_name = options.value<std::string>("BC.Neumann");
     aq.top_elevation->select_steady_step(aq.stress_step);
     aq.bottom_elevation->select_steady_step(aq.stress_step);
     aq.Porosity->select_steady_step(aq.stress_step);
     aq.GroundwaterRecharge->select_steady_step(aq.stress_step);
     for (const auto &k : aq.HydraulicConductivity) if (k) k->select_steady_step(aq.stress_step);
-    aq.NeumanBoundaries.select_steady_step(aq.stress_step);
 
     // Validate boundary tables before mesh setup (also for --validate-only).
     npsat_flow::DirichletBoundary<dim> boundary;
     boundary.set_lateral_matching_tolerances(aq.boundary_half_width, aq.boundary_min_overlap);
     boundary.read_data(aq.dirichlet_file_names, 1.0, mpi_communicator, 17, aq.Dirs.input);
     for (const auto &part : boundary.get_parts()) part.interp->select_steady_step(aq.stress_step);
+    npsat_flow::GHBBoundary<dim> ghb;
+    ghb.set_lateral_matching_tolerances(aq.boundary_half_width, aq.boundary_min_overlap);
+    ghb.read_data(aq.ghb_file_name, 1.0, 1.0, mpi_communicator, 1000, aq.Dirs.input);
+    for (const auto &part : ghb.get_parts()) {
+        part.head_interp->select_steady_step(aq.stress_step);
+        part.conductance_interp->select_steady_step(aq.stress_step);
+    }
+    npsat_flow::NeumannBoundary<dim> neumann;
+    neumann.set_lateral_matching_tolerances(aq.boundary_half_width, aq.boundary_min_overlap);
+    neumann.read_data(aq.neumann_file_name, 1.0, mpi_communicator, 2000, aq.Dirs.input);
+    neumann.select_steady_step(aq.stress_step);
     // Transient metadata is accepted but not used in this steady solver. Validate
     // supplied interpolation files to prevent unnoticed stale/malformed inputs.
     for (const char *key : {"Properties.Sy", "Properties.Ss", "IC.Head"}) {

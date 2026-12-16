@@ -1,7 +1,9 @@
 2
-BOT 4 2 constant.master
+BOT 4 constant.master
 0 0
 100 0
 100 100
 0 100
-BOUNDARY_LINE 0 1 lateral.master
+EDGE 2 lateral.master
+0 0
+0 100

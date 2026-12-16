@@ -36,8 +36,8 @@ already exist for a solve. The example README gives the `mkdir` command.
 | `Sources.Well_Data/Well_Rates/Well_factor` | v2 well geometry, separate rates and multiplier |
 | `Sources.Stream_Data/Stream_Rates/Stream_factor` | v2 stream geometry, separate rates and multiplier |
 | `BC.Dirichlet`, `HalfWidth`, `MinOverlap` | v2 boundary grammar and lateral matching tolerances |
-| `BC.Neumann` | Still v1's BOT/BOUNDARY_LINE grammar from `interpolation_v2.md`; this is not a completed v2 Neumann implementation |
-| `BC.GHB` | Must be empty until milestone 2; a nonempty value fails explicitly |
+| `BC.Neumann` | Shared `TYPE nv flux_master` part grammar; BOT/EDGE/EDGETOP only. Positive flux is inward; TOP is recharge and is rejected here |
+| `BC.GHB` | Shared `TYPE nv head_master conductance_master` part grammar; conductance density must be finite and nonnegative |
 | `Simulation.Steady_state` | Must be 1; no transient solve |
 | `Simulation.Start_step` | Nonnegative zero-based stress column, applied consistently to loaded flow interpolation data and source rates |
 | `Simulation.Confined` | 0/1; confined requires FEM.MeshIterations=1 to keep geometry fixed |
@@ -63,7 +63,7 @@ columns are stress scenarios. A one-column table broadcasts its sole column to
 any selected stress. A multi-column table must contain the requested column;
 v1 INI does not clamp or cycle it. Every region is checked, including regions
 that a center-point sample would not visit. Geometry, K, porosity, recharge,
-Dirichlet and legacy Neumann all use this selection. In-memory moving-surface
+Dirichlet, GHB and Neumann all use this selection. In-memory moving-surface
 interpolants continue to use their newly computed one-column data.
 
 The spatial grammars remain those in [interpolation_v2.md](interpolation_v2.md).
@@ -112,7 +112,7 @@ degenerate stream geometry, and missing geometry/rate pairs are errors.
 
 ## MPI behavior and limits
 
-INI, interpolation, well, stream and Neumann input text is read on rank 0 and
+INI, interpolation, well, stream and boundary input text is read on rank 0 and
 broadcast. Numeric-table parsing errors are broadcast before dimensions/data,
 preventing workers from waiting forever when root cannot read a file. Existing
 chunked transfers retain `int` counts for old MPI interfaces; matrix product

@@ -207,10 +207,27 @@ namespace npsat_flow {
             bg::append(line, boost_point(b[0], b[1]));
 
             double length = 0.0;
+            const double face_dx = b[0] - a[0];
+            const double face_dy = b[1] - a[1];
+            const double face_length = std::sqrt(face_dx * face_dx + face_dy * face_dy);
+            if (face_length <= 0.0)
+                return 0.0;
 
-            for (const auto &buf : buffered_polygons)
+
+            for (unsigned int segment_index = 0; segment_index < buffered_polygons.size(); ++segment_index)
             {
+                const auto &buf = buffered_polygons[segment_index];
                 std::vector<bg::model::linestring<boost_point>> out;
+                const double segment_dx = points[segment_index + 1][0] - points[segment_index][0];
+                const double segment_dy = points[segment_index + 1][1] - points[segment_index][1];
+                const double segment_length = std::sqrt(segment_dx * segment_dx + segment_dy * segment_dy);
+                if (segment_length <= 0.0)
+                    continue;
+                const double alignment = std::abs(face_dx * segment_dx + face_dy * segment_dy) /
+                                         (face_length * segment_length);
+                if (alignment < 0.5)
+                    continue;
+
                 bg::intersection(line, buf, out);
 
                 for (const auto &seg : out)

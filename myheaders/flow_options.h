@@ -115,7 +115,6 @@ public:
                 "Confined v1 flow requires FEM.MeshIterations=1 (fixed mesh)");
         require(value<double>("Solver.System_tol") > 0 && value<int>("Solver.System_iterations") > 0,
                 "Solver tolerance and iteration limit must be positive");
-        require(value<std::string>("BC.GHB").empty(), "BC.GHB assembly is not implemented; milestone 2");
         require(value<std::string>("FEM.WellModel") == "legacy" || value<std::string>("FEM.WellModel") == "mnw",
                 "FEM.WellModel must be legacy or mnw");
         for (const char *kind : {"Well", "Stream"}) {

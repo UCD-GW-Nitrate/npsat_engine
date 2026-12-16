@@ -34,7 +34,7 @@ Generated mapping used by the Boost adapter. See `shared_flow_inputs.md` for sem
 | `a Groundwater recharge` | `Sources.Rch_Data` | `` | string |
 | `b Stream recharge` | `Sources.Stream_Data` | `` | string |
 | `c Wells` | `Sources.Well_Data` | `` | string |
-| `d Neumann Conditions` | `BC.Neumann` | `` | string |
+| `d Neumann Conditions` | `BC.Neumann` | `` | string; filename now uses the shared part grammar, not the old record grammar |
 | `e Recharge multiplier` | `Sources.Rch_factor` | `1` | double |
 | `f Well multiplier` | `Sources.Well_factor` | `1` | double |
 | `g Stream multiplier` | `Sources.Stream_factor` | `1` | double |
@@ -42,6 +42,8 @@ Generated mapping used by the Boost adapter. See `shared_flow_inputs.md` for sem
 | `b Solver tolerance` | `Solver.System_tol` | `1e-8` | double |
 | `c Max iterations` | `Solver.System_iterations` | `1000` | int |
 | `d Output details` | `FEM.AMGDetails` | `0` | int |
+
+`BC.GHB` has no legacy `.prm` field; the INI key directly selects the shared GHB part file.
 | `a Max refinements iterations` | `FEM.MaxRefinements` | `0` | int |
 | `b Top fraction` | `FEM.TopFraction` | `0.15` | double |
 | `c Bottom fraction` | `FEM.BottomFraction` | `0.01` | double |

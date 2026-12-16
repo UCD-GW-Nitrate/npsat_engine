@@ -1,6 +1,6 @@
 # NPSAT development
 
-Work in Ubuntu WSL at `/home/giorgk/projects/npsat_engine` using native
+Work in Ubuntu WSL at `/home/giorg/projects/npsat_engine` using native
 CMake and MPI without Docker. Prefer C++11 features compatible with GCC 5.
 The deal.II build uses C++14.
 

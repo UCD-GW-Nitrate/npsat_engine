@@ -70,11 +70,12 @@ parameters are a half width of 20 and minimum overlap of 5, in model units.
 The application rebuilds its top/bottom boundary-ID lists after assignment so
 recharge and mesh updates continue to recognize those faces.
 
-The Neumann outer file keeps this solver's `TYPE N multiplier master_file`
-records. BOT takes N polygon vertices. BOUNDARY_LINE takes N=0 and a master
-containing LATERAL_POLYLINE spatial data. Values use time column 0, with the
-existing Neumann multiplier applied once. Well and stream source-file formats
-are unchanged.
+The Neumann outer file now uses the shared `TYPE N flux_master` records.
+`BOT` takes a polygon (or two-corner rectangle); `EDGE` and `EDGETOP`
+take a polyline. `TOP` is rejected because top flux is recharge. Stress
+selection comes from `Simulation.Start_step`, and positive flux enters the
+aquifer. The former multiplier/BOUNDARY_LINE outer grammar is intentionally
+unsupported. Well and stream source-file formats are unchanged.
 
 ## Build and verification
 

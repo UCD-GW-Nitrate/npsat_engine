@@ -240,6 +240,8 @@ public:
 
     //! dirichlet_file_names is file name that contains a list of filenames with the dirichlet boundary conditions
     std::string                         dirichlet_file_names;
+    std::string                         ghb_file_name;
+    std::string                         neumann_file_name;
 
     //! This is a prefix name that is used as prefix for the various output files
     std::string                         sim_prefix;
@@ -299,15 +301,12 @@ public:
     //! This holds the information about the wells in the aquifer
     Well_Set<dim>                       wells;
 
-    BoundaryConditions::Neumann<dim>    NeumanBoundaries;
-
     //! A boolean value which is set to false if there are no wells
     bool                                have_wells;
 
     //! A boolean value which is set to false if there are no streams
     bool                                have_streams;
 
-    bool                                have_neumann;
 
     //! Holds the Refinements parameters
     RefinementParameters                refine_param;
@@ -333,7 +332,6 @@ template <int dim>
 AquiferProperties<dim>::AquiferProperties(){
     have_wells = false;
     have_streams = false;
-    have_neumann = false;
     use_rel_elev_file = false;
 }
 

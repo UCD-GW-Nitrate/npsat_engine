@@ -70,11 +70,12 @@ int main(int argc, char **argv) {
         if (cell->is_locally_owned())
             matched += cell->face(5)->boundary_id() == 17;
     check(dealii::Utilities::MPI::sum(matched, MPI_COMM_WORLD), 1);
-    BoundaryConditions::Neumann<3> neumann;
-    AssertThrow(neumann.getData(root + "/neumann.dat", root, MPI_COMM_WORLD), dealii::ExcMessage("Neumann read failed"));
-    auto copied_neumann = neumann;
-    check(copied_neumann.interpolate(p, 0), 20);
-    AssertThrow(copied_neumann.isPartofBoundary(p, 0), dealii::ExcMessage("Bottom face not matched"));
-    check(copied_neumann.interpolate(dealii::Point<3>(0,25,5), 1), 12.5);
+    npsat_flow::NeumannBoundary<3> neumann;
+    neumann.read_data("neumann.dat", 1.0, MPI_COMM_WORLD, 2000, root);
+    AssertThrow(neumann.size() == 2, dealii::ExcMessage("Neumann part count"));
+    check(neumann.get_parts()[0].function->value(p), 10);
+    check(neumann.get_parts()[1].function->value(dealii::Point<3>(0,25,5)), 12.5);
+    neumann.assign_to_triangulation(tria);
+    AssertThrow(neumann.part_for_boundary_id(2000) != nullptr, dealii::ExcMessage("Bottom part not indexed"));
     std::cout << "Interpolation integration checks passed\n";
 }

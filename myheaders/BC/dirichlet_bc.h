@@ -315,7 +315,7 @@ namespace npsat_flow {
         /**
          * @brief Read one geometry block and convert it to Boost geometry.
          */
-        BoundaryRegion<dim> read_boundary_region(std::istream &in, const BoundaryKind, const int nv) const {
+        BoundaryRegion<dim> read_boundary_region(std::istream &in, const BoundaryKind kind, const int nv) const {
             if (nv <= 0)
                 throw std::runtime_error("Dirichlet boundary entries must have nv > 0.");
 
@@ -336,7 +336,9 @@ namespace npsat_flow {
             BoundaryRegion<dim> region;
             region.points = std::move(pts);
 
-            if (region.points.size() == 2)
+            if (kind == BoundaryKind::EDGE || kind == BoundaryKind::EDGETOP)
+                region.set_lateral_polyline_buffer(region.points, lateral_half_width);
+            else if (region.points.size() == 2)
                 region.set_rectangle(region.points);
             else
                 region.set_polygon(region.points);
@@ -422,11 +424,8 @@ namespace npsat_flow {
 
             if (kind == BoundaryKind::EDGE || kind == BoundaryKind::EDGETOP)
             {
-                for (const auto &p : face_points)
-                    if (region.contains_point(p))
-                        return true;
-
-                return false;
+                const auto edge = representative_face_edge_xy(face_points);
+                return region.lateral_buffer_intersection_length(edge.first, edge.second) >= min_lateral_overlap;
             }
 
             return false;

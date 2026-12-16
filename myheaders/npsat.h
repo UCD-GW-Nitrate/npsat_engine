@@ -28,6 +28,7 @@
 #include "dsimstructs.h"
 #include "mesh_struct.h"
 #include "neumann_boundary.h"
+#include "BC/ghb_bc.h"
 #include "BC/dirichlet_bc.h"
 #include "steady_state.h"
 //#include "mix_mesh.h"
@@ -113,6 +114,8 @@ private:
     // Boundary Conditions
     std::map<types::boundary_id, const Function<dim>* >             dirichlet_boundary;
     npsat_flow::DirichletBoundary<dim>          DirBC;
+    npsat_flow::GHBBoundary<dim>                GHBBoundaries;
+    npsat_flow::NeumannBoundary<dim>            NeumannBoundaries;
     std::vector<int>                            top_boundary_ids;
     std::vector<int>                            bottom_boundary_ids;
 
@@ -303,6 +306,20 @@ void NPSAT<dim>::make_grid(){
     if (AQProps.shared_flow_input)
         for (const auto &part : DirBC.get_parts()) part.interp->select_steady_step(AQProps.stress_step);
 
+    GHBBoundaries.set_lateral_matching_tolerances(AQProps.boundary_half_width,
+                                                   AQProps.boundary_min_overlap);
+    GHBBoundaries.read_data(AQProps.ghb_file_name, 1.0, 1.0, mpi_communicator,
+                            1000, AQProps.Dirs.input);
+    for (const auto &part : GHBBoundaries.get_parts()) {
+        part.head_interp->select_steady_step(AQProps.stress_step);
+        part.conductance_interp->select_steady_step(AQProps.stress_step);
+    }
+    NeumannBoundaries.set_lateral_matching_tolerances(AQProps.boundary_half_width,
+                                                       AQProps.boundary_min_overlap);
+    NeumannBoundaries.read_data(AQProps.neumann_file_name, 1.0, mpi_communicator,
+                                2000, AQProps.Dirs.input);
+    if (AQProps.shared_flow_input)
+        NeumannBoundaries.select_steady_step(AQProps.stress_step);
     if (AQProps.print_init_mesh >0){
         std::ofstream out (AQProps.Dirs.output + AQProps.sim_prefix + "_init_mesh_" + Utilities::int_to_string(my_rank,4) + ".vtk");
         GridOut grid_out;
@@ -469,6 +486,8 @@ void NPSAT<dim>::solve_refine(){
 
         DirBC.assign_to_triangulation(triangulation, dirichlet_boundary);
         dirichlet_boundary = DirBC.get_function_map();
+        GHBBoundaries.assign_to_triangulation(triangulation);
+        NeumannBoundaries.assign_to_triangulation(triangulation);
         top_boundary_ids.assign(1, GeometryInfo<dim>::faces_per_cell - 1);
         bottom_boundary_ids.assign(1, GeometryInfo<dim>::faces_per_cell - 2);
         for (const auto &part : DirBC.get_parts()) {
@@ -486,7 +505,8 @@ void NPSAT<dim>::solve_refine(){
                        dirichlet_boundary,
                        HK_function[0],
                        GR_funct,
-                       AQProps.NeumanBoundaries,
+                       GHBBoundaries,
+                       NeumannBoundaries,
                        top_boundary_ids,
                         AQProps.solver_param);
 

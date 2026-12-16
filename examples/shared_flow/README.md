@@ -18,6 +18,7 @@ mpirun -np 2 build-flow/npsat -c examples/shared_flow/sources.ini
 Supply `-DDEAL_II_DIR=...` and `-DBOOST_ROOT=...` if necessary. Older CMake can
 use `mkdir build-flow; cd build-flow; cmake ..` instead of `-S/-B`. No Python
 is needed to run the executable. The optional regression harness requires Python 3.
+This directory is the maintained multi-file reader/MPI test pack.
 Output is ignored by Git and repeated manual runs overwrite that case's outputs.
 The harness instead refuses to overwrite an existing run directory.
 
@@ -52,11 +53,22 @@ cmake --build build-flow-tests -- -j2
 python3 tests/shared_flow_tests.py --exe build-flow/npsat --output build-flow/shared-checks --reader build-flow-tests/shared_reader_probe
 ```
 
-The suite copies this input directory into each test case, tests one/two MPI
-ranks, verifies analytic solutions and step-0 fixed/moving references, and checks
-nonzero exits for malformed inputs under MPI with a timeout. Each case retains
-its generated INI, input files, run log and any numerical output. The final
-`results.json` summarizes results. Choose a fresh `--output` directory to rerun.
+The suite copies this input directory into each test case, tests one through four
+MPI ranks by default, verifies analytic solutions and MPI-rank-invariant totals
+and extrema, and checks nonzero exits for malformed inputs under MPI with a
+timeout. Each case retains its generated INI, input files, run log and any
+numerical output. The final `results.json` summarizes results.
+
+Use `--ranks 1`, `--ranks 1,2,4`, or `--ranks 1-4` to select processor counts.
+The 1- and 2-rank fixed/moving cases also compare with the durable step-0 VTU
+references; ranks 3 and 4 use analytic and cross-rank checks because VTU
+partition layouts legitimately differ with processor count.
+
+The input set exercises separate master/value/spatial files, two stress columns,
+one-column broadcasting, constant/grid/scatter/lateral interpolation, Dirichlet
+and retained Neumann grammars, shared wells, and shared streams. GHB remains an
+expected rejection until milestone 2, and MNW solves remain an expected rejection
+until milestone 3. Validation-only cases isolate reading from solving.
 
 To compare against a local v2 checkout without modifying it:
 

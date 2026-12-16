@@ -2,6 +2,7 @@
 #define STEADY_STATE_H
 
 #include <math.h>
+#include <set>
 
 #include <deal.II/distributed/tria.h>
 #include <deal.II/distributed/grid_refinement.h>
@@ -36,6 +37,7 @@
 #include "dsimstructs.h"
 #include "neumann_boundary.h"
 #include "BC/dirichlet_bc.h"
+#include "BC/ghb_bc.h"
 
 
 struct SimPrintFlags{
@@ -73,7 +75,8 @@ public:
            std::map<types::boundary_id, const Function<dim>* >&     dirichlet_boundary,
            ConductivityFunction<dim>&               HK_function,
            npsat_flow::InterpolationFunction<dim>&                 groundwater_recharge,
-           BoundaryConditions::Neumann<dim>&    Neumann_conditions,
+           const npsat_flow::GHBBoundary<dim>&  GHB_conditions,
+           const npsat_flow::NeumannBoundary<dim>& Neumann_conditions,
            std::vector<int>&                    top_boundary_ids,
            SolverParameters&                    solver_param_in);
 
@@ -96,16 +99,21 @@ private:
     MPI_Comm                                    mpi_communicator;
     DoFHandler<dim>&                            dof_handler;
     const FE_Q<dim>&                            fe;
+    AffineConstraints<double>                  hanging_constraints;
     AffineConstraints<double>&                  constraints;
     IndexSet                                  	locally_owned_dofs;
     IndexSet                                  	locally_relevant_dofs;
     TrilinosWrappers::MPI::Vector& 				locally_relevant_solution;
     TrilinosWrappers::SparseMatrix 			  	system_matrix;
+    TrilinosWrappers::SparseMatrix             reaction_matrix;
+    TrilinosWrappers::MPI::Vector              reaction_rhs;
+    std::set<types::global_dof_index>           owned_dirichlet_dofs;
     TrilinosWrappers::MPI::Vector&       	  	system_rhs;
     std::map<types::boundary_id, const Function<dim>* >&				dirichlet_boundary;
     ConductivityFunction<dim>	 					HK;
     npsat_flow::InterpolationFunction<dim> 						GWRCH;
-    BoundaryConditions::Neumann<dim>            Neumann;
+    const npsat_flow::GHBBoundary<dim>&          GHB;
+    const npsat_flow::NeumannBoundary<dim>&      Neumann;
     std::vector<int>                            top_boundary_ids;
     SolverParameters                            solver_param;
 
@@ -116,7 +124,13 @@ private:
     int                                         n_proc;
 
     void setup_system();
+    void report_budget();
     void assemble();
+    double budget_recharge = 0.0;
+    double budget_wells = 0.0;
+    double budget_streams = 0.0;
+    double ghb_conductance_integral = 0.0;
+    std::vector<double> budget_neumann;
     void solve();
     void output(int iter, std::string output_file,
                 parallel::distributed::Triangulation<dim>& 	triangulation,
@@ -147,7 +161,8 @@ GWFLOW<dim>::GWFLOW(MPI_Comm&                           mpi_communicator_in,
                     std::map<types::boundary_id, const Function<dim>* >&    dirichlet_boundary_in,
                     ConductivityFunction<dim>&              HK_function,
                     npsat_flow::InterpolationFunction<dim>&               groundwater_recharge,
-                    BoundaryConditions::Neumann<dim>&   Neumann_conditions,
+                    const npsat_flow::GHBBoundary<dim>& GHB_conditions,
+                    const npsat_flow::NeumannBoundary<dim>& Neumann_conditions,
                     std::vector<int>&                   top_boundary_ids_in,
                     SolverParameters&                   solver_param_in)
     :
@@ -161,6 +176,7 @@ GWFLOW<dim>::GWFLOW(MPI_Comm&                           mpi_communicator_in,
       HK(HK_function),
       GWRCH(groundwater_recharge),
       Neumann(Neumann_conditions),
+      GHB(GHB_conditions),
       top_boundary_ids(top_boundary_ids_in),
       solver_param(solver_param_in),
       pcout(std::cout,(Utilities::MPI::this_mpi_process(mpi_communicator) == 0)),
@@ -184,14 +200,32 @@ void GWFLOW<dim>::setup_system(){
     locally_relevant_solution.reinit (locally_owned_dofs, locally_relevant_dofs, mpi_communicator);
 
     system_rhs.reinit (locally_owned_dofs, mpi_communicator);
+    reaction_rhs.reinit(locally_owned_dofs, mpi_communicator);
     //system_rhs = 0;
 
+    hanging_constraints.clear();
+    hanging_constraints.reinit(locally_relevant_dofs);
+    DoFTools::make_hanging_node_constraints(dof_handler, hanging_constraints);
+    hanging_constraints.close();
     constraints.clear ();
     constraints.reinit (locally_relevant_dofs);
     DoFTools::make_hanging_node_constraints (dof_handler, constraints);
     VectorTools::interpolate_boundary_values(dof_handler, dirichlet_boundary, constraints);
     constraints.close ();
 
+
+    owned_dirichlet_dofs.clear();
+    for (auto cell = dof_handler.begin_active(); cell != dof_handler.end(); ++cell)
+        if (cell->is_locally_owned())
+            for (unsigned int face = 0; face < GeometryInfo<dim>::faces_per_cell; ++face)
+                if (cell->face(face)->at_boundary() &&
+                    dirichlet_boundary.count(cell->face(face)->boundary_id()) != 0) {
+                    std::vector<types::global_dof_index> face_dofs(fe.dofs_per_face);
+                    cell->face(face)->get_dof_indices(face_dofs);
+                    for (const auto dof : face_dofs)
+                        if (locally_owned_dofs.is_element(dof))
+                            owned_dirichlet_dofs.insert(dof);
+                }
     DynamicSparsityPattern dynamic_sparsity_pattern(dof_handler.n_dofs(),
                                                     dof_handler.n_dofs());
     DoFTools::make_sparsity_pattern (dof_handler, dynamic_sparsity_pattern,constraints, false);
@@ -203,6 +237,15 @@ void GWFLOW<dim>::setup_system(){
                           locally_owned_dofs,
                           dynamic_sparsity_pattern,
                           mpi_communicator);
+    DynamicSparsityPattern reaction_sparsity(dof_handler.n_dofs(),
+                                             dof_handler.n_dofs());
+    DoFTools::make_sparsity_pattern(dof_handler, reaction_sparsity,
+                                    hanging_constraints, false);
+    SparsityTools::distribute_sparsity_pattern(
+        reaction_sparsity, dof_handler.n_locally_owned_dofs_per_processor(),
+        mpi_communicator, locally_relevant_dofs);
+    reaction_matrix.reinit(locally_owned_dofs, locally_owned_dofs,
+                           reaction_sparsity, mpi_communicator);
 }
 
 template <int dim>
@@ -238,7 +281,8 @@ void GWFLOW<dim>::assemble(){
 
 
     double QRCH_TOT = 0;
-    std::vector<double> QFLOW_TOT(Neumann.Nbnd(),0);
+    std::vector<double> QFLOW_TOT(Neumann.size(),0);
+    double GHB_CONDUCTANCE = 0.0;
     typename DoFHandler<dim>::active_cell_iterator
     cell = dof_handler.begin_active(),
     endc = dof_handler.end();
@@ -275,8 +319,7 @@ void GWFLOW<dim>::assemble(){
 
             for (unsigned int i_face=0; i_face < GeometryInfo<dim>::faces_per_cell; ++i_face){
                 if(cell->face(i_face)->at_boundary()){
-                    if ((cell->face(i_face)->boundary_id() == 5 && dim == 3) ||
-                            (cell->face(i_face)->boundary_id() == 3 && dim == 2)){ // Top recharge
+                    if (i_face == GeometryInfo<dim>::faces_per_cell - 1) { // geometric top recharge
                         fe_face_values.reinit (cell, i_face);
                         double weight = recharge_weight<dim>(cell, i_face);
                         GWRCH.value_list(fe_face_values.get_quadrature_points(), recharge_values);
@@ -299,58 +342,47 @@ void GWFLOW<dim>::assemble(){
                             }
                         }
                     }
-                    if (Neumann.Nbnd() > 0){
-                        for (int ibnd = 0; ibnd < Neumann.Nbnd(); ++ibnd){
-                            if (((cell->face(i_face)->boundary_id() == 4 && dim == 3) ||
-                                (cell->face(i_face)->boundary_id() == 2 && dim == 2)) &&
-                                  Neumann.getType(ibnd) == BoundaryConditions::BoundaryType::BOT){ // Flows from bottom face
+                    const auto *neumann_part =
+                        Neumann.part_for_boundary_id(cell->face(i_face)->boundary_id());
+                    if (neumann_part != nullptr) {
+                        fe_face_values.reinit(cell, i_face);
+                        const std::vector<Point<dim>> points =
+                            fe_face_values.get_quadrature_points();
+                        const unsigned int part_index =
+                            static_cast<unsigned int>(neumann_part - &Neumann.get_parts().front());
+                        for (unsigned int q = 0; q < n_face_q_points; ++q) {
+                            const double flux = neumann_part->function->value(points[q]);
+                            AssertThrow(std::isfinite(flux),
+                                        ExcMessage("Nonfinite Neumann flux."));
+                            const double integrated = flux * fe_face_values.JxW(q);
+                            QFLOW_TOT[part_index] += integrated;
+                            for (unsigned int i = 0; i < dofs_per_cell; ++i)
+                                cell_rhs(i) += integrated * fe_face_values.shape_value(i, q);
+                        }
+                    }
 
-                                fe_face_values.reinit (cell, i_face);
-                                std::vector<Point<dim> > q_pnts = fe_face_values.get_quadrature_points();
-                                for (unsigned int q_point = 0; q_point < n_face_q_points; ++q_point){
-                                    double flow_rate = 0.0;
-                                    if (Neumann.isPartofBoundary(q_pnts[q_point], ibnd)) {
-                                        flow_rate = Neumann.interpolate(q_pnts[q_point], ibnd);
-                                    }
-                                    for (unsigned int i = 0; i < dofs_per_cell; ++i){
-                                        double Q_flow = flow_rate *
-                                                fe_face_values.shape_value(i,q_point)*
-                                                fe_face_values.JxW(q_point);
-
-                                        cell_rhs(i) += Q_flow;
-                                        QFLOW_TOT[ibnd] += Q_flow;
-                                    }
-                                }
-                            }
-                            else if (((dim == 3 && cell->face(i_face)->boundary_id() != 4 && cell->face(i_face)->boundary_id() != 5) ||
-                                     (dim == 2 && cell->face(i_face)->boundary_id() != 2 && cell->face(i_face)->boundary_id() != 3)) &&
-                                    Neumann.getType(ibnd) == BoundaryConditions::BoundaryType::BOUNDARY_LINE){
-                                double cx3,cy3,cx4,cy4;
-                                cx3 = cell->face(i_face)->vertex(0)[0]; cy3 = cell->face(i_face)->vertex(0)[1];
-                                cx4 = cell->face(i_face)->vertex(1)[0]; cy4 = cell->face(i_face)->vertex(1)[1];
-                                // Sometimes the faces are oriented in such a way that vertices 0 and 1 have the same x and y coordinates
-                                // In such cases we use the 2nd point
-                                if (Point<2>(cx3,cy3).distance(Point<2>(cx4,cy4)) < 0.1){
-                                    cx4 = cell->face(i_face)->vertex(2)[0]; cy4 = cell->face(i_face)->vertex(2)[1];
-                                }
-                                Point<dim> A, B;
-                                A[0] = cx3; A[1] = cy3;
-                                B[0] = cx4; B[1] = cy4;
-                                if (Neumann.isPartofBoundary(A,B,ibnd)){
-                                    fe_face_values.reinit (cell, i_face);
-                                    std::vector<Point<dim> > q_pnts = fe_face_values.get_quadrature_points();
-                                    for (unsigned int q_point = 0; q_point < n_face_q_points; ++q_point){
-                                        double flow_rate = Neumann.interpolate(q_pnts[q_point], ibnd);
-                                        for (unsigned int i = 0; i < dofs_per_cell; ++i){
-                                            double Q_flow = flow_rate *
-                                                            fe_face_values.shape_value(i,q_point)*
-                                                            fe_face_values.JxW(q_point);
-
-                                            cell_rhs(i) += Q_flow;
-                                            QFLOW_TOT[ibnd] += Q_flow;
-                                        }
-                                    }
-                                }
+                    const auto ghb_it =
+                        GHB.get_function_map().find(cell->face(i_face)->boundary_id());
+                    if (ghb_it != GHB.get_function_map().end()) {
+                        fe_face_values.reinit(cell, i_face);
+                        const std::vector<Point<dim>> points =
+                            fe_face_values.get_quadrature_points();
+                        for (unsigned int q = 0; q < n_face_q_points; ++q) {
+                            const double external_head = ghb_it->second.head->value(points[q]);
+                            const double conductance =
+                                ghb_it->second.conductance->value(points[q]);
+                            AssertThrow(std::isfinite(external_head),
+                                        ExcMessage("Nonfinite GHB external head."));
+                            AssertThrow(std::isfinite(conductance) && conductance >= 0.0,
+                                        ExcMessage("GHB conductance must be finite and nonnegative."));
+                            const double c_jxw = conductance * fe_face_values.JxW(q);
+                            GHB_CONDUCTANCE += c_jxw;
+                            for (unsigned int i = 0; i < dofs_per_cell; ++i) {
+                                const double phi_i = fe_face_values.shape_value(i, q);
+                                cell_rhs(i) += c_jxw * external_head * phi_i;
+                                for (unsigned int j = 0; j < dofs_per_cell; ++j)
+                                    cell_matrix(i,j) += c_jxw * phi_i *
+                                        fe_face_values.shape_value(j, q);
                             }
                         }
                     }
@@ -362,6 +394,9 @@ void GWFLOW<dim>::assemble(){
                                                     local_dof_indices,
                                                     system_matrix,
                                                     system_rhs);
+            hanging_constraints.distribute_local_to_global(
+                cell_matrix, cell_rhs, local_dof_indices,
+                reaction_matrix, reaction_rhs);
 
         }
     }
@@ -369,18 +404,25 @@ void GWFLOW<dim>::assemble(){
     MPI_Barrier(mpi_communicator);
     // Sum up Flow contributions for display
     sum_scalar<double>(QRCH_TOT, n_proc, mpi_communicator, MPI_DOUBLE);
-    for (int ii = 0; ii < Neumann.Nbnd(); ++ii)
+    for (unsigned int ii = 0; ii < Neumann.size(); ++ii)
         sum_scalar<double>(QFLOW_TOT[ii], n_proc, mpi_communicator, MPI_DOUBLE);
+    sum_scalar<double>(GHB_CONDUCTANCE, n_proc, mpi_communicator, MPI_DOUBLE);
+    budget_recharge = QRCH_TOT;
+    budget_neumann = QFLOW_TOT;
+    ghb_conductance_integral = GHB_CONDUCTANCE;
+
 
     if (my_rank == 0){
         std::cout << "\t QRCH: [" << QRCH_TOT << "]" << std::endl;
-        for (int ii = 0; ii < Neumann.Nbnd(); ++ii)
+        for (unsigned int ii = 0; ii < Neumann.size(); ++ii)
             std::cout << "\t QFLOW(" << ii << "): [" << QFLOW_TOT[ii] << "]" << std::endl;
     }
     MPI_Barrier(mpi_communicator);
 
     system_matrix.compress (VectorOperation::add);
     system_rhs.compress (VectorOperation::add);
+    reaction_matrix.compress(VectorOperation::add);
+    reaction_rhs.compress(VectorOperation::add);
 }
 
 template <int dim>
@@ -425,6 +467,18 @@ void GWFLOW<dim>::solve(){
     //DoFTools::extract_constant_modes(dof_handler, dof_handler.get_fe_collection().component_mask(extractor),data.constant_modes);
 
     preconditioner.initialize (system_matrix, data);
+    unsigned int anchor_dofs = static_cast<unsigned int>(owned_dirichlet_dofs.size());
+    sum_scalar<unsigned int>(anchor_dofs, n_proc, mpi_communicator, MPI_UNSIGNED);
+    if (anchor_dofs == 0 && ghb_conductance_integral <= 0.0) {
+        double prescribed = budget_recharge + budget_wells + budget_streams;
+        for (const double value : budget_neumann)
+            prescribed += value;
+        AssertThrow(false, ExcMessage(
+            "Unanchored pure-Neumann problem; prescribed net inflow is " +
+            std::to_string(prescribed) +
+            ". Add Dirichlet or positive-conductance GHB data."));
+    }
+
 
     solver.connect(std::bind(&GWFLOW<dim>::writeSolverConverge, this, std::placeholders::_1,std::placeholders::_2,std::placeholders::_3));
 
@@ -439,8 +493,71 @@ void GWFLOW<dim>::solve(){
 
     constraints.distribute (completely_distributed_solution);
     locally_relevant_solution = completely_distributed_solution;
+    report_budget();
 }
 
+
+template <int dim>
+void GWFLOW<dim>::report_budget()
+{
+    TrilinosWrappers::MPI::Vector owned_solution(locally_owned_dofs, mpi_communicator);
+    owned_solution = locally_relevant_solution;
+    TrilinosWrappers::MPI::Vector residual(locally_owned_dofs, mpi_communicator);
+    reaction_matrix.vmult(residual, owned_solution);
+    residual.add(-1.0, reaction_rhs);
+
+    double dirichlet_reaction = 0.0;
+    for (const auto dof : owned_dirichlet_dofs)
+        dirichlet_reaction += residual[dof];
+    sum_scalar<double>(dirichlet_reaction, n_proc, mpi_communicator, MPI_DOUBLE);
+
+    const QGauss<dim-1> quadrature(2);
+    FEFaceValues<dim> face_values(fe, quadrature,
+        update_values | update_quadrature_points | update_JxW_values);
+    std::vector<double> head(quadrature.size());
+    double ghb_inflow = 0.0;
+    for (auto cell = dof_handler.begin_active(); cell != dof_handler.end(); ++cell) {
+        if (!cell->is_locally_owned())
+            continue;
+        for (unsigned int face = 0; face < GeometryInfo<dim>::faces_per_cell; ++face) {
+            if (!cell->face(face)->at_boundary())
+                continue;
+            const auto ghb = GHB.get_function_map().find(cell->face(face)->boundary_id());
+            if (ghb == GHB.get_function_map().end())
+                continue;
+            face_values.reinit(cell, face);
+            face_values.get_function_values(locally_relevant_solution, head);
+            const std::vector<Point<dim>> points = face_values.get_quadrature_points();
+            for (unsigned int q = 0; q < quadrature.size(); ++q) {
+                const double external_head = ghb->second.head->value(points[q]);
+                const double conductance = ghb->second.conductance->value(points[q]);
+                ghb_inflow += conductance * (external_head - head[q]) *
+                              face_values.JxW(q);
+            }
+        }
+    }
+    sum_scalar<double>(ghb_inflow, n_proc, mpi_communicator, MPI_DOUBLE);
+
+    double neumann_total = 0.0;
+    for (const double value : budget_neumann)
+        neumann_total += value;
+    const double imbalance = budget_recharge + budget_wells + budget_streams +
+                             neumann_total + ghb_inflow + dirichlet_reaction;
+    const double scale = std::max(
+        1.0e-30, std::abs(budget_recharge) + std::abs(budget_wells) +
+        std::abs(budget_streams) + std::abs(neumann_total) +
+        std::abs(ghb_inflow) + std::abs(dirichlet_reaction));
+    if (my_rank == 0)
+        std::cout << std::setprecision(16)
+                  << "BUDGET Recharge=" << budget_recharge
+                  << " Neumann=" << neumann_total
+                  << " GHB=" << ghb_inflow
+                  << " Dirichlet=" << dirichlet_reaction
+                  << " Wells=" << budget_wells
+                  << " Streams=" << budget_streams
+                  << " Imbalance=" << imbalance
+                  << " Relative=" << std::abs(imbalance)/scale << std::endl;
+}
 template <int dim>
 void GWFLOW<dim>::output(int iter, std::string output_file,
                          parallel::distributed::Triangulation<dim>& 	triangulation,
@@ -520,6 +637,23 @@ void GWFLOW<dim>::Simulate(int iter,                                     std::st
     setup_system();
 
 
+    wells.add_contributions(reaction_rhs,
+                            dof_handler,
+                            fe,
+                            hanging_constraints,
+                            HK,
+                            mpi_communicator);
+    reaction_rhs.compress(VectorOperation::add);
+    budget_wells = reaction_rhs.mean_value() * reaction_rhs.size();
+
+    streams.add_contributions(reaction_rhs,
+                              dof_handler,
+                              fe,
+                              hanging_constraints,
+                              top_boundary_ids, my_rank, n_proc, mpi_communicator);
+    reaction_rhs.compress(VectorOperation::add);
+    budget_streams =
+        reaction_rhs.mean_value() * reaction_rhs.size() - budget_wells;
     wells.add_contributions(system_rhs,
                             dof_handler,
                             fe,

@@ -7,7 +7,7 @@ Flow assembly and tracing algorithms are unchanged.
 
 ## Current work — 2026-12-16
 
-Use the native Ubuntu WSL checkout at `/home/giorgk/projects/npsat_engine`
+Use the native Ubuntu WSL checkout at `/home/giorg/projects/npsat_engine`
 on `fem-flow-migration`. Earlier Docker and branch notes are historical.
 See [the change log](CHANGELOG.md) and section 2.1 for the next implementation.
 
@@ -339,9 +339,10 @@ to the same physical files. Full HMFEM flow execution is not claimed by step 1.
 Only steady mode is accepted. Nsteps is metadata; Start_step selects one stress,
 and MeshIterations controls v1 solve/move iterations. Confined mode requires a
 fixed mesh. Supplied Sy/Ss/IC.Head masters and a delta-time file are read/validated
-as inactive steady metadata, not assembled as transient storage. GHB must remain
-empty until milestone 2. Neumann still uses the documented v1 BOT/BOUNDARY_LINE
-outer grammar; v2 general Neumann support remains unfinished. The new readers are
+as inactive steady metadata, not assembled as transient storage. At the end of
+step 1, GHB remained blocked and Neumann still used BOT/BOUNDARY_LINE. Milestone
+2 superseded that temporary state with the shared part grammar documented in
+section 2.2; no old-boundary-format compatibility remains. The readers are
 stricter than v2 about malformed inputs and missing stress columns. Validation
 does not prove spatial coverage, positive conductivity everywhere, mesh validity,
 well intersection, full physical budget closure or output writability.
@@ -411,11 +412,12 @@ and mapping document are the maintained sources and need no generator to build.
 
 Before Aqua deployment, rebuild with its actual GCC 5/deal.II/MPI/Trilinos stack
 and archive its versions/results as described in 0.1. Existing warnings and
-large-scale I/O/MPI limitations remain outside this step. The next implementation
-work is milestone 2: GHB/general Neumann assembly and reaction-based budget
-accounting, using the now-testable INI/shared-data path. MNW assembly remains
-milestone 3. Do not remove the legacy reader until its tracing/gather consumers
-and the documented comparison cases have an agreed migration path.
+large-scale I/O/MPI limitations remain outside this step. Milestone 2
+boundary assembly and reaction accounting is complete; see section 2.2. The
+next implementation work is milestone 3 MNW coupling, using the boundary
+budgets as its conservation foundation. The general legacy reader remains for
+tracing/gather workflows, but obsolete boundary-format compatibility is not
+retained.
 
 ### 2. Boundary assembly and initial budget accounting
 
@@ -429,9 +431,10 @@ Acceptance: constant-head zero-flow, linear-head Dirichlet, prescribed-flux bala
 
 1. **Start with a fixed box and boundary input tests.** Adapt the pinned v2
    GHB geometry and head/leakance masters in `myheaders/BC/`. Extend
-   `flow_options.h` and `user_input.h` validation. Preserve BOT and
-   BOUNDARY_LINE. Test both stress columns, one-column constants, missing
-   files and invalid conductance. Keep unsupported solves blocked until
+   `flow_options.h` and `user_input.h` validation. During implementation,
+   replace the obsolete BOT/BOUNDARY_LINE grammar with the common part format;
+   top flux remains recharge. Test both stress columns, one-column constants,
+   missing files and invalid conductance. Keep unsupported solves blocked until
    the corresponding assembly is available.
 2. **Classify faces once per mesh state.** Coordinate assignment in `npsat.h`
    after Dirichlet tagging resets IDs. Preserve geometric top/bottom identity.
@@ -452,6 +455,45 @@ Acceptance: constant-head zero-flow, linear-head Dirichlet, prescribed-flux bala
    equal heads, prescribed flux, conflicting boundaries and a moving mesh.
    Compare heads, integrated flows and reactions on one and two MPI ranks.
    Record tolerances and results in section 2.2 and the change log.
+
+#### 2.2 Implementation record - 2026-12-16
+
+Milestone 2 items 1-5 are implemented in the primary `npsat_engine` tree.
+Boundary records now share the prototype grammar: a part count followed by
+`TYPE nv value_master` for Dirichlet/Neumann or
+`TYPE nv head_master conductance_master` for GHB and then XY vertices.
+Neumann is meaningful on bottom and lateral faces only. Top flux is supplied by
+`Sources.Rch_Data`; a TOP Neumann record is rejected. Positive prescribed flux
+and positive budget values are inward. GHB uses `c(h_ext-h)`, with finite
+nonnegative conductance density.
+
+Face IDs are rebuilt after each mesh state. Geometric top identity remains
+separate, so recharge is additive with supported top GHB and stream terms.
+Dirichlet/GHB/Neumann overlaps are errors; lateral matching requires buffered,
+directionally aligned overlap and configured GHB parts may not match zero faces.
+The solver rejects an unanchored system instead of silently regularizing it.
+
+The original cell operator/load is assembled through hanging-node constraints
+without Dirichlet elimination to recover reactions after the solve. The
+`BUDGET` line reports signed Recharge, Neumann, GHB, Dirichlet, Wells and
+Streams, algebraic imbalance and a normalized discrepancy. For a truly
+zero-flow case the absolute imbalance is authoritative because the normalized
+denominator also approaches zero.
+
+`examples/boundary_flow/` contains fixed/moving GHB, two stress directions,
+zero/equal-head, bottom/lateral flux and invalid configurations.
+`tests/boundary_flow_tests.py` passed 32 analytic/error cases on ranks 1-4 in
+native WSL. The fixed top-GHB result was 2857.142857142865 inward versus
+-2857.142857142856 Dirichlet reaction; bottom and lateral Neumann totals were
+10 and 1.2 respectively, with closure below 2e-8. Generated outputs remain
+outside Git.
+
+Next is milestone 3: implement MNW FEM coupling and compare it with the selectable
+legacy well model only where their physical assumptions agree. The immediate
+test order is single connection, multi-screen conductivity contrast,
+zero-pumping crossflow, injection/skin sensitivity, dry/disconnected screens,
+then partition/hanging-node cases. Milestones 4-7 remain in the order below.
+
 
 ### 3. MNW FEM coupling and legacy comparison
 

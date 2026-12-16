@@ -1,335 +1,248 @@
-#ifndef NEUMANN_BOUNDARY_H
-#define NEUMANN_BOUNDARY_H
+#ifndef NPSAT_NEUMANN_BOUNDARY_H
+#define NPSAT_NEUMANN_BOUNDARY_H
 
-
-//#include <deal.II/dofs/function_map.h>
 #include <deal.II/distributed/tria.h>
 
+#include "BC/boundary_base.h"
 #include "interpolation/interpolation_function.h"
 
-//#include "cgal_functions.h"
-
-#include "boost_functions.h"
-
-
-namespace BoundaryConditions{
-
+namespace npsat_flow {
 using namespace dealii;
 
-enum class BoundaryType{BOT,BOUNDARY_LINE};
-
-/*! A primitive boundary shape.
+/**
+ * Prescribed inward flux boundaries using the common v2 boundary grammar:
  *
- * A primitive shape boundary is a polygon that is associated with a single constant value.
+ * N
+ * TYPE nv flux_master
+ * x1 y1
+ * ...
+ * xnv ynv
  *
+ * TYPE is BOT, EDGE, or EDGETOP. TOP is deliberately rejected: top prescribed
+ * flux is groundwater recharge and belongs in Sources.Rch_Data.
  */
-
-class BoundPrim{
+template <int dim>
+class NeumannBoundary
+{
 public:
-    //! This holds the X coordinates of the polygon
-    std::vector<double> Xcoords;
+    struct Part {
+        BoundaryKind kind;
+        BoundaryRegion<dim> region;
+        types::boundary_id boundary_id = numbers::invalid_boundary_id;
+        std::shared_ptr<InterpInterface<dim>> interp;
+        std::unique_ptr<InterpolationFunction<dim>> function;
 
-    //! This holds the Y coordinates of the polygon
-    std::vector<double> Ycoords;
-
-    //! This is the dirichlet value
-    std::string value;
-
-    //! The type of boundary. It can be any of the keywords TOP, BOT, EDGE
-    std::string TYPE;
-
-    //! This is the minimum point of the polygon bounding box
-    Point<2> BBmin;
-
-    //! This is the maximum point of the polygon bounding box
-    Point<2> BBmax;
-
-    //! A method that checks if any point in the list is inside the bounding box of the primitive polygon
-    bool is_any_point_insideBB(std::vector<double> x, std::vector<double> y);
-
-    bool is_any_point_insideBB(double x, double y);
-
-    bool Point_in_BB(double xmin, double ymin, double xmax, double ymax, double x, double y);
-
-    bool is_point_inside_poly(double x, double y);
-
-    boost_polygon poly;
-};
-
-bool BoundPrim::is_any_point_insideBB(std::vector<double> x, std::vector<double> y){
-    bool outcome = false;
-    double xmin = 99999999999;
-    double ymin = 99999999999;
-    double xmax = -99999999999;
-    double ymax = -99999999999;
-    for (unsigned int i = 0; i < x.size(); ++i){
-        if (xmin > x[i]) xmin = x[i];
-        if (ymin > y[i]) ymin = y[i];
-        if (xmax < x[i]) xmax = x[i];
-        if (ymax < y[i]) ymax = y[i];
-        if (Point_in_BB(BBmin[0], BBmin[1], BBmax[0], BBmax[1], x[i], y[i])){
-            outcome = true;
-            break;
+        void set(BoundaryKind kind_in,
+                 BoundaryRegion<dim> region_in,
+                 types::boundary_id boundary_id_in,
+                 std::shared_ptr<InterpInterface<dim>> interp_in)
+        {
+            kind = kind_in;
+            region = std::move(region_in);
+            boundary_id = boundary_id_in;
+            interp = std::move(interp_in);
+            function.reset(new InterpolationFunction<dim>(interp));
         }
+    };
+
+    using TriaType = parallel::distributed::Triangulation<dim>;
+    using CellIterator = typename TriaType::active_cell_iterator;
+
+    void clear() { parts.clear(); }
+
+    void set_lateral_matching_tolerances(double half_width,
+                                         double min_overlap_length)
+    {
+        AssertThrow(std::isfinite(half_width) && half_width > 0.0,
+                    ExcMessage("BC.HalfWidth must be positive."));
+        AssertThrow(std::isfinite(min_overlap_length) && min_overlap_length >= 0.0,
+                    ExcMessage("BC.MinOverlap must be nonnegative."));
+        lateral_half_width = half_width;
+        min_lateral_overlap = min_overlap_length;
     }
 
-    if (!outcome){
-        if (Point_in_BB(xmin, ymin, xmax, ymax, BBmin[0], BBmin[1]))
-            outcome = true;
-        else{
-            if (Point_in_BB(xmin, ymin, xmax, ymax, BBmax[0], BBmax[1]))
-                outcome = true;
-            else{
-                if (Point_in_BB(xmin, ymin, xmax, ymax, BBmin[0], BBmax[1]))
-                    outcome = true;
-                else{
-                    if (Point_in_BB(xmin, ymin, xmax, ymax, BBmax[0], BBmin[1]))
-                        outcome = true;
-                }
+    void read_data(const std::string &filename,
+                   double factor = 1.0,
+                   MPI_Comm comm = MPI_COMM_WORLD,
+                   types::boundary_id first_custom_id = 2000,
+                   const std::string &input_path = "")
+    {
+        clear();
+        if (filename.empty())
+            return;
+
+        const std::string boundary_file = resolve_relative_path(input_path, filename);
+        std::string boundary_text;
+        read_text_file_mpi(boundary_file, comm, boundary_text);
+        std::istringstream in(boundary_text);
+
+        int n_parts = 0;
+        in >> n_parts;
+        AssertThrow(in && n_parts >= 0 &&
+                    static_cast<std::size_t>(n_parts) <= boundary_text.size(),
+                    ExcMessage("Invalid Neumann file: " + boundary_file));
+        parts.resize(static_cast<unsigned int>(n_parts));
+
+        for (int i = 0; i < n_parts; ++i) {
+            std::string type_string;
+            std::string flux_master;
+            int n_vertices = 0;
+            in >> type_string >> n_vertices >> flux_master;
+            AssertThrow(in && n_vertices > 0 &&
+                        static_cast<std::size_t>(n_vertices) <= boundary_text.size(),
+                        ExcMessage("Invalid Neumann boundary record"));
+
+            const BoundaryKind kind = boundary_kind_from_string(type_string);
+            AssertThrow(kind != BoundaryKind::TOP,
+                        ExcMessage("TOP Neumann is not supported; use Sources.Rch_Data."));
+            AssertThrow((kind == BoundaryKind::BOT && n_vertices >= 2) ||
+                        ((kind == BoundaryKind::EDGE || kind == BoundaryKind::EDGETOP) &&
+                         n_vertices >= 2),
+                        ExcMessage("Neumann BOT needs a rectangle/polygon and lateral types need a polyline."));
+
+            std::vector<Point<dim>> points(static_cast<unsigned int>(n_vertices));
+            for (int iv = 0; iv < n_vertices; ++iv) {
+                double x = 0.0, y = 0.0;
+                in >> x >> y;
+                AssertThrow(in && std::isfinite(x) && std::isfinite(y),
+                            ExcMessage("Invalid Neumann vertex"));
+                points[static_cast<unsigned int>(iv)][0] = x;
+                points[static_cast<unsigned int>(iv)][1] = y;
+            }
+
+            BoundaryRegion<dim> region;
+            region.points = points;
+            if (kind == BoundaryKind::BOT) {
+                if (points.size() == 2)
+                    region.set_rectangle(points);
+                else
+                    region.set_polygon(points);
+            } else {
+                region.set_lateral_polyline_buffer(points, lateral_half_width);
+            }
+
+            std::shared_ptr<InterpInterface<dim>> interp(new InterpInterface<dim>());
+            interp->read_master_file(flux_master, factor, comm, input_path,
+                                     lateral_half_width, min_lateral_overlap);
+            parts[static_cast<unsigned int>(i)].set(
+                kind, std::move(region),
+                static_cast<types::boundary_id>(first_custom_id + i),
+                std::move(interp));
+        }
+
+        std::string trailing;
+        AssertThrow(!(in >> trailing), ExcMessage("Unexpected trailing token in Neumann file: " + trailing));
+    }
+
+    void select_steady_step(unsigned int step)
+    {
+        for (auto &part : parts)
+            part.interp->select_steady_step(step);
+    }
+
+    unsigned int size() const { return parts.size(); }
+    const std::vector<Part> &get_parts() const { return parts; }
+
+    std::vector<unsigned int> matching_parts(const CellIterator &cell,
+                                             unsigned int iface) const
+    {
+        std::vector<unsigned int> matches;
+        for (unsigned int i = 0; i < parts.size(); ++i)
+            if (face_matches(cell, iface, parts[i]))
+                matches.push_back(i);
+        return matches;
+    }
+
+    const Part *part_for_boundary_id(types::boundary_id id) const
+    {
+        for (const auto &part : parts)
+            if (part.boundary_id == id)
+                return &part;
+        return nullptr;
+    }
+
+    void assign_to_triangulation(TriaType &triangulation)
+    {
+        for (auto cell = triangulation.begin_active(); cell != triangulation.end(); ++cell) {
+            if (!(cell->is_locally_owned() || cell->is_ghost()))
+                continue;
+            for (unsigned int iface = 0; iface < GeometryInfo<dim>::faces_per_cell; ++iface) {
+                if (!cell->face(iface)->at_boundary())
+                    continue;
+                const std::vector<unsigned int> matches = matching_parts(cell, iface);
+                if (matches.empty())
+                    continue;
+                AssertThrow(matches.size() == 1, ExcMessage("Overlapping Neumann boundary parts."));
+                AssertThrow(cell->face(iface)->user_index() == 0,
+                            ExcMessage("Neumann overlaps another boundary condition."));
+                cell->face(iface)->set_all_boundary_ids(parts[matches[0]].boundary_id);
+                cell->face(iface)->set_user_index(3);
             }
         }
     }
-    return outcome;
-}
-
-bool BoundPrim::Point_in_BB(double xmin, double ymin, double xmax, double ymax, double x, double y){
-    if (x > xmin && x < xmax && y > ymin && y < ymax)
-        return true;
-    else
-        return false;
-}
-
-bool BoundPrim::is_any_point_insideBB(double x, double y){
-    if (Point_in_BB(BBmin[0], BBmin[1], BBmax[0], BBmax[1], x, y)){
-        return true;
-    }
-    return false;
-}
-
-bool BoundPrim::is_point_inside_poly(double x, double y){
-    boost_point pnt(x,y);
-    return boost::geometry::within(pnt, poly);
-}
-
-
-template<int dim>
-class Neumann{
-public:
-    //! A constructor that does nothing
-    Neumann();
-
-    double interpolate(Point<dim> p, int ibnd);
-
-    /*!
-     * \brief Reads the Neumann boundary condition file. This file should contain flow boundaries around the domain
-     * or at the bottom. For the flows from the top set as recharge.
-     *
-     * The format of the input file is as follows
-     * NBND : the number of boundaries in the file
-     * next line
-     * TYPE N mult VALUE
-     * where
-     * TYPE : is either BOT or BOUNDARY_LINE
-     * N : if the type is BOT N is the number of points that define the polygon
-     * For BOUNDARY_LINE N must be 0
-     * mult: is a multiplier for the boundary values. set it to 1 if no multiplier is used
-     * VALUE: interpolation master file relative to the input directory.
-     * For BOUNDARY_LINE the master must contain a LATERAL_POLYLINE interpolant.
-     * next lines
-     * For BOT the next N lines should contain the x and y coordinates of the polygon
-     * X Y
-     *
-     *
-     * @param filename
-     * @return
-     */
-    bool getData(std::string filename, const std::string &input_path, MPI_Comm comm);
-    int Nbnd();
-    void select_steady_step(unsigned int step) {
-        for (const auto &interp : interp_funct) interp->select_steady_step(step);
-    }
-    BoundaryType getType(int i);
-    bool isPartofBoundary(Point<dim> p, int ibnd);
-    bool isPartofBoundary(Point<dim> pa, Point<dim> pb, int ibnd);
-
 
 private:
-    int Nb = 0;
-    std::vector<BoundPrim> boundary_parts;
-    std::vector<std::shared_ptr<npsat_flow::InterpInterface<dim>>> interp_funct;
-    std::vector<BoundaryType> bnd_type;
-    std::vector<double> multiplier;
+    std::vector<Part> parts;
+    double lateral_half_width = 20.0;
+    double min_lateral_overlap = 5.0;
 
+    static std::vector<Point<dim>> face_points(const CellIterator &cell,
+                                                unsigned int iface)
+    {
+        std::vector<Point<dim>> result;
+        for (unsigned int iv = 0; iv < GeometryInfo<dim>::vertices_per_face; ++iv)
+            result.push_back(cell->face(iface)->vertex(iv));
+        return result;
+    }
+
+    static std::pair<Point<dim>, Point<dim>>
+    projected_lateral_edge(const std::vector<Point<dim>> &points)
+    {
+        const double tolerance = 1.0e-10;
+        std::vector<Point<dim>> unique;
+        for (const auto &point : points) {
+            bool found = false;
+            for (const auto &other : unique) {
+                const double dx = point[0] - other[0];
+                const double dy = point[1] - other[1];
+                if (std::sqrt(dx*dx + dy*dy) <= tolerance) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                unique.push_back(point);
+        }
+        AssertThrow(unique.size() == 2,
+                    ExcMessage("Expected two unique XY vertices on a lateral face."));
+        return std::make_pair(unique[0], unique[1]);
+    }
+
+    bool face_matches(const CellIterator &cell, unsigned int iface,
+                      const Part &part) const
+    {
+        if (!cell->face(iface)->at_boundary())
+            return false;
+        const unsigned int top = GeometryInfo<dim>::faces_per_cell - 1;
+        const unsigned int bottom = GeometryInfo<dim>::faces_per_cell - 2;
+
+        if (part.kind == BoundaryKind::BOT)
+            return iface == bottom && part.region.face_polygon_intersects(face_points(cell, iface));
+
+        if (iface == top || iface == bottom)
+            return false;
+        if (part.kind == BoundaryKind::EDGETOP && !cell->face(top)->at_boundary())
+            return false;
+
+        const auto edge = projected_lateral_edge(face_points(cell, iface));
+        if (part.region.lateral_buffer_intersection_length(edge.first, edge.second) <
+            min_lateral_overlap)
+            return false;
+        return !part.interp->requires_lateral_face_overlap() ||
+               part.interp->face_matches_lateral_overlap(edge.first, edge.second);
+    }
 };
 
-template<int dim>
-Neumann<dim>::Neumann(){
-    Nb = 0;
-}
+} // namespace npsat_flow
 
-template<int dim>
-int Neumann<dim>::Nbnd(){
-    return Nb;
-}
-
-template<int dim>
-BoundaryType Neumann<dim>::getType(int i){
-    return bnd_type[i];
-}
-
-template<int dim>
-bool Neumann<dim>::isPartofBoundary(Point<dim> p, int ibnd) {
-    bool out = false;
-    if (ibnd >= bnd_type.size())
-        return out;
-
-    if (bnd_type[ibnd] == BoundaryType::BOT){
-        if (boundary_parts[ibnd].is_any_point_insideBB(p[0], p[1])){
-            if (boundary_parts[ibnd].is_point_inside_poly(p[0], p[1])){
-                out = true;
-            }
-        }
-    }
-    return out;
-}
-
-template<int dim>
-bool Neumann<dim>::isPartofBoundary(Point<dim> pa, Point<dim> pb, int ibnd) {
-    bool out = false;
-    if (ibnd >= bnd_type.size())
-        return out;
-    if (bnd_type[ibnd] == BoundaryType::BOUNDARY_LINE){
-        out = interp_funct[ibnd]->face_matches_lateral_overlap(pa,pb);
-    }
-    return out;
-}
-
-template<int dim>
-double Neumann<dim>::interpolate(Point<dim> p, int ibnd){
-
-    double out = 0.0;
-    if (dim == 2){
-        std::cout << "Neuman conditions in 2D are not impemented yet" << std::endl;
-    }
-    else if (dim == 3){
-        out = interp_funct[ibnd]->interpolate(p, 0) * multiplier[ibnd];
-        //if (bnd_type[ibnd] == BoundaryType::BOT){
-        //    if (boundary_parts[ibnd].is_any_point_insideBB(p[0], p[1])){
-        //        if (boundary_parts[ibnd].is_point_inside_poly(p[0], p[1])){
-        //            out = interp_funct[ibnd]->interpolate(p, 0) * multiplier[ibnd];
-        //        }
-        //    }
-        //}
-        //else if (bnd_type[ibnd] == BoundaryType::BOUNDARY_LINE){
-        //    out = interp_funct[ibnd]->interpolate(p, 0) * multiplier[ibnd];
-        //}
-    }
-    return out;
-}
-
-template<int dim>
-bool Neumann<dim>::getData(std::string filename, const std::string &input_path, MPI_Comm comm){
-    std::string boundary_text;
-    npsat_flow::read_text_file_mpi(filename, comm, boundary_text);
-    std::istringstream datafile(boundary_text);
-    if (!datafile.good()){
-        std::cout << "Can't open " << filename << std::endl;
-        return false;
-    }
-    else{
-        std::string line, tmp;
-        {// NBND number of boundaries
-            getline(datafile, line);
-            std::istringstream inp(line.c_str());
-            inp >> Nb;
-            AssertThrow(inp && Nb >= 0 && static_cast<std::size_t>(Nb) <= boundary_text.size(),
-                        ExcMessage("Invalid Neumann boundary count"));
-            boundary_parts.resize(Nb);
-            interp_funct.resize(Nb);
-            bnd_type.resize(Nb);
-            multiplier.resize(Nb);
-        }
-        for (int i = 0; i < Nb; ++i){
-            std::string type, value;
-            int np;
-            double mult;
-
-            {// TYPE N VALUE (For each boundary)
-                getline(datafile, line);
-                std::istringstream inp(line.c_str());
-                inp >>type;
-                if (type.compare("BOT") == 0){
-                    bnd_type[i] = BoundaryType::BOT;
-                }
-                else if (type.compare("BOUNDARY_LINE") == 0){
-                    bnd_type[i] = BoundaryType::BOUNDARY_LINE;
-                }
-                else{
-                    AssertThrow(false, ExcMessage("Unknown Neumann type: " + type));
-                }
-                inp >> np;
-                inp >> mult;
-                multiplier[i] = mult;
-                inp >> value;
-                AssertThrow(inp && std::isfinite(mult) &&
-                            ((type == "BOT" && np >= 3) || (type == "BOUNDARY_LINE" && np == 0)),
-                            ExcMessage("Invalid Neumann boundary record"));
-            }
-            if (dim == 2){
-                std::cout << "Neumann readers are not implemented for 2D" << std::endl;
-                return false;
-            }
-            else if (dim == 3){
-                switch (bnd_type[i]) {
-                case BoundaryType::BOT:
-                {// in BOT case the geometry is a polygon
-                    double x, y;
-                    std::vector<boost_point> tmp_pnts;
-                    boundary_parts[i].BBmin[0] = 99999999999;
-                    boundary_parts[i].BBmin[1] = 99999999999;
-                    boundary_parts[i].BBmax[0] = -99999999999;
-                    boundary_parts[i].BBmax[1] = -99999999999;
-                    for (int iv = 0; iv < np; ++iv){
-                        getline(datafile, line);
-                        std::istringstream inp(line.c_str());
-                        inp >> x;
-                        AssertThrow(inp && std::isfinite(x), ExcMessage("Invalid Neumann vertex"));
-                        // X coordinate
-                        if (x < boundary_parts[i].BBmin[0])
-                            boundary_parts[i].BBmin[0] = x;
-                        if (x > boundary_parts[i].BBmax[0])
-                            boundary_parts[i].BBmax[0] = x;
-                         boundary_parts[i].Xcoords.push_back(x);
-
-                         // Y coordinate
-                         inp >> y;
-                         AssertThrow(inp && std::isfinite(y), ExcMessage("Invalid Neumann vertex"));
-                         if (y < boundary_parts[i].BBmin[1])
-                             boundary_parts[i].BBmin[1] = y;
-                         if (y > boundary_parts[i].BBmax[1])
-                             boundary_parts[i].BBmax[1] = y;
-                         boundary_parts[i].Ycoords.push_back(y);
-                         tmp_pnts.push_back(boost_point(x,y));
-
-                    }
-                    boost::geometry::assign_points(boundary_parts[i].poly, tmp_pnts);
-                    boost::geometry::correct(boundary_parts[i].poly);
-                    interp_funct[i] = std::make_shared<npsat_flow::InterpInterface<dim>>();
-                    interp_funct[i]->read_master_file(value, 1.0, comm, input_path);
-                }
-                break;
-                case BoundaryType::BOUNDARY_LINE:{
-                    interp_funct[i] = std::make_shared<npsat_flow::InterpInterface<dim>>();
-                    interp_funct[i]->read_master_file(value, 1.0, comm, input_path);
-                }
-                break;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-}
-
-#endif // NEUMANN_BOUNDARY_H
+#endif
