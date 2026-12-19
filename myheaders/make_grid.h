@@ -99,11 +99,17 @@ namespace AquiferGrid{
         left_bottom[dim-1] = 0;
         right_top[dim-1] = 100;
 
-        dealii::GridGenerator::subdivided_hyper_rectangle(triangulation,
-                                                          n_cells,
-                                                          left_bottom,
-                                                          right_top,
-                                                          true);
+        // Preserve the vertical fractions on the reference grid. Generating
+        // equal-height layers here would alter physical screen overlap and
+        // subsequent refinement even when the input specifies graded layers.
+        std::vector<std::vector<double>> spacing(dim);
+        for (unsigned int d=0; d<dim; ++d)
+            spacing[d].assign(n_cells[d], (right_top[d]-left_bottom[d])/n_cells[d]);
+        if (geom_param.vert_discr.size()>1)
+            for (unsigned int i=0; i<n_cells[dim-1]; ++i)
+                spacing[dim-1][i]=100.0*(geom_param.vert_discr[i+1]-geom_param.vert_discr[i]);
+        dealii::GridGenerator::subdivided_hyper_rectangle(triangulation, spacing,
+                                                          left_bottom, right_top, true);
     }
 
     template <int dim>
@@ -123,7 +129,13 @@ namespace AquiferGrid{
                 if (done){
 #if _DIM>2
                     if (!geom_param.use_rel_elev_file) {
-                        dealii::GridGenerator::extrude_triangulation(tria2D,geom_param.vert_discr.size(), 100, tria3D);
+                        // Both BOX and FILE use the supplied relative vertical slices.
+                        // Preserve these fractions through initial refinement
+                        // and all later elevation-only movement.
+                        std::vector<double> slices;
+                        for (double fraction : geom_param.vert_discr)
+                            slices.push_back(100.0 * fraction);
+                        dealii::GridGenerator::extrude_triangulation(tria2D, slices, tria3D);
                     }
                     else{
                         int nlay = readLayerRelativeElevation();
@@ -171,13 +183,6 @@ namespace AquiferGrid{
                             }
                         }
                     }
-
-                    // This is going to work for deal version 9 and higher
-                    /*std::vector<double> slices;
-                    for (unsigned int i = 0; i < geom_param.vert_discr.size(); ++i)
-                        slices.push_back(100.0 * static_cast<double>(geom_param.vert_discr[i]));
-
-                    dealii::GridGenerator::extrude_triangulation(tria2D, slices, tria3D); */
 
                     convert_to_parallel(tria3D, triangulation);
                     //triangulation.refine_global(geom_param.N_init_refinement);

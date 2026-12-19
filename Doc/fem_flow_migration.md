@@ -1,22 +1,23 @@
 # Steady-state FEM flow migration plan
 
-Status: steps 0 and 1 implemented, 2026-11-19; local verification is recorded in
-0.1 and 1.1. Aqua validation remains open.
-The user approved C++14 instead of strict C++11 after the dependency audit below.
-Flow assembly and tracing algorithms are unchanged.
+Status: milestones 0-2 implemented, plus initial mesh lifecycle and inspection
+(section 2.3, 2026-12-18) and the Ichnos export part of milestone 6
+(section 2.4, 2026-12-19). The next implementation milestone is MNW FEM coupling.
+Aqua validation remains open; use native CMake and MPI in Ubuntu WSL for local
+development. The dependency audit below records the C++14 requirement.
 
-## Current work — 2026-12-16
+## Current work - 2026-12-19
 
 Use the native Ubuntu WSL checkout at `/home/giorg/projects/npsat_engine`
 on `fem-flow-migration`. Earlier Docker and branch notes are historical.
-See [the change log](CHANGELOG.md) and section 2.1 for the next implementation.
+See [the change log](CHANGELOG.md) and sections 2.4 and 3 for the next implementation.
 
 ## Baselines and scope
 
 - Working branch: `codex/fem-flow-migration`.
 - Base: latest fetched `origin/topo3`, `51888a1e75aa5f4ab5cb8b9a211936c6f3591493`.
 - Reference: local `G:/UCDAVIS/ClionProjects/npsat_v2_9_3`, branch `trace_dbg`, commit `8e45fff` at inspection. Pin this reference for initial comparisons; its remote freshness was not checked.
-- Target: continuous finite-element steady groundwater flow in `npsat.cc`, retaining v1 mesh movement and refinement. Reuse v2 data formats and suitable physics/helpers, not its HMFEM assembly.
+- Target: continuous finite-element steady groundwater flow in `npsat.cc`, retaining v1 elevation movement on initially refined, fixed connectivity. Reuse v2 data formats and suitable physics/helpers, not its HMFEM assembly.
 - Required platform: deal.II 9.3, C++14, GCC 5, the installed Aqua MPI and Trilinos stack. C++14 was explicitly approved during step 0 because deal.II 9.3 cannot compile as strict C++11. Actual Aqua compiler/dependency versions still need to be recorded.
 - Leave particle-tracing algorithms and their existing consumed formats unchanged. New flow exports must be separate or explicitly opt-in.
 - No transient storage solve. Time-series inputs select a steady stress scenario.
@@ -27,7 +28,7 @@ See [the change log](CHANGELOG.md) and section 2.1 for the next implementation.
 | Area | v1 location and current state | v2 reference and migration implication |
 | --- | --- | --- |
 | Flow | `myheaders/steady_state.h`: assembly, CG/AMG, output | `npsat_flow/main_class_impl/npsat_flow_assemble.impl.h` uses HMFEM condensation; derive FEM terms independently |
-| Driver/mesh | `myheaders/npsat.h`: `solve_refine`, refinement, elevation updates | Retain v1 lifecycle; rebuild all geometric source/boundary mappings after each mesh change |
+| Driver/mesh | `myheaders/npsat.h`: `solve_refine`, refinement, elevation updates | Initial user-defined refinement only; rebuild geometry-dependent mappings after elevation movement |
 | Configuration | `myheaders/user_input.h` uses deal.II parameters | `npsat_flow/flow_input.h` uses Boost.Program_options; adapt option vocabulary and validation |
 | Interpolation | `myheaders/interpolation/`, `TimeSeries.h`, `BC/dirichlet_bc.h` already migrated in topo3 | Existing migration predates inspected trace_dbg; test compatibility rather than recopy wholesale |
 | Scenario | `Doc/interpolation_v2.md` documents time column zero | v2 has `Simulation.Steady_state` and `Simulation.Start_step`; use one selected column consistently |
@@ -495,6 +496,57 @@ zero-pumping crossflow, injection/skin sensitivity, dry/disconnected screens,
 then partition/hanging-node cases. Milestones 4-7 remain in the order below.
 
 
+#### 2.3 Initial mesh lifecycle and inspection - 2026-12-18
+
+Before MNW, the full v2 initial refinement controls were adopted in v1.
+Global and target-based local passes (wells, streams, top and depth,
+Dirichlet, GHB, Neumann) are performed on the initial mesh only. The well
+screen acceptance threshold follows v2's minimum of absolute length and
+cell-height fraction. Top-depth membership travels across rank boundaries.
+The former solution-driven refinement/coarsening options were removed.
+Unconfined solves keep the initial connectivity and update only vertex z
+coordinates using the current head surface and the reference elevations.
+
+Schema declaration, scalar configuration mapping and physical data loading
+are separate stages. Initial mesh preparation/inspection is isolated in
+initial_mesh.h. Mesh-only exit is available before solver setup, including
+with MNW geometry, and exports VTK or property-enriched VTU/PVTU data.
+See the shared flow inputs document for defaults and field definitions.
+The dedicated MPI regression driver tests 70 initial-mesh cases across
+ranks 1-4, including refined moving meshes, repeated top-depth passes,
+graded BOX and FILE layers, boundary values and mesh-only exits. The existing
+52 shared-input checks, 32 boundary checks and 3 CTest cases also passed
+in native WSL. The default 16-cell test box becomes 464 cells on every rank
+count, and explicit zero counts preserve the 16-cell geometry. The legacy
+PRM fixed and moving baselines on one and two ranks also retain zero maximum
+decoded difference and identical diagnostics.
+
+#### 2.4 Source assembly cleanup and Ichnos velocity export - 2026-12-19
+
+Source contributions are evaluated once and distributed to both constrained
+and hanging-node-only right-hand sides. The source functions return their
+MPI-reduced signed applied rates for the budget. The driver flag
+update_elevation_from_head now explicitly denotes free-surface elevation
+movement. Mesh connectivity remains fixed during solving.
+
+The v2 tracking export portion of milestone 6 is implemented ahead of MNW.
+The final-solve FEM Darcy field is evaluated at cell Gauss points using the
+physical Q1 head gradients and local conductivity. One or eight samples per
+cell correspond to Gauss orders one and two. The v2 binary face-mode field
+is reserved and set to zero for compatibility with the same readers.
+The exact v2 velocity/graph wire protocol is retained. Writer groups,
+readback verification and bounded
+retry/delay controls are shared with the v2 configuration vocabulary.
+See [Ichnos export](ichnos_export.md) for the formats, defaults, tests and
+Redist-to-Ichnos pipeline. The 40-case MPI suite passed on ranks 1-4.
+Eight direct v2 comparisons match the binary headers and graphs byte-for-byte
+and velocity records to 1e-8. The actual Redist and the Ichnos velocity/graph
+reader probe successfully consumed all eight downstream datasets.
+The nonuniform source case also matches the original v1 velocity-cloud
+export at all eight interior Gauss points on ranks 1-4, within the old
+cloud's six-decimal precision. General flow output and cellwise
+conservation remain open in milestones 6 and 7.
+
 ### 3. MNW FEM coupling and legacy comparison
 
 Build screen/cell intersections and shape-function coupling, add stable well DOFs and distributed sparsity, and assemble the symmetric coupled equations above. Start with confined fully wet wells, then implement wet/dry conductance and pumping policy with explicit convergence guards. Keep legacy simple wells selectable and report the chosen model.
@@ -503,11 +555,16 @@ Acceptance: single-connection pumping balance, multiple screens with unequal con
 
 ### 4. Mesh movement and refinement integration
 
-Preserve `solve_refine` and existing elevation/refinement modes. After movement, refinement or repartition, rebuild DoFs/constraints, boundary matches, screen intersections, stream/recharge integration, material evaluations and matrix sparsity. Transfer heads as an initial guess where valid and preserve well identities rather than stale cell/DOF indices.
+Preserve the fixed-connectivity lifecycle established in section 2.3. After
+unconfined elevation movement, rebuild geometry-dependent boundary matches,
+screen intersections, stream/recharge integration and material evaluations.
+Review whether DoF/constraint and matrix sparsity reuse is safe for the fixed
+topology. Transfer heads as an initial guess where valid and preserve well
+identities.
 
-Add head-update, mesh-displacement and budget convergence criteria with maximum iterations. Evaluate damping and mesh-quality rejection/rollback; never accept inverted cells or nonpositive layer thickness. Separate mesh-refinement iterations from physical nonlinear convergence in reporting.
+Add head-update, mesh-displacement and budget convergence criteria with maximum iterations. Evaluate damping and mesh-quality rejection/rollback; never accept inverted cells or nonpositive layer thickness. Report initial refinement independently of physical nonlinear convergence.
 
-Acceptance: fixed and moving meshes, refinement and coarsening, changed screen intersections, partition changes, stable water table and budget. All published results correspond to a solved final mesh.
+Acceptance: fixed and moving meshes after initial user-defined refinement, fixed connectivity during solves, changed screen intersections, stable water table and budget. All published results correspond to a solved final mesh.
 
 ### 5. Solver and preconditioner improvements
 
@@ -518,6 +575,10 @@ Benchmark the coupled system, block preconditioning and well elimination before 
 Acceptance: residual correctness including zero RHS, anisotropy/contrast tests, rank scaling, setup/solve time and memory measurements. Performance changes must preserve head and budget accuracy.
 
 ### 6. Complete budgets and safe ASCII/binary flow outputs
+
+The Redist/Ichnos velocity and graph export is implemented in section 2.4,
+including batched write verification and retry. The general flow exports
+and remaining per-entity budgets below are still planned.
 
 Report signed inflow/outflow by recharge, streams, Neumann, GHB, Dirichlet reactions and wells; include per-boundary/per-well totals, requested/delivered pumping, absolute residual and a documented normalized discrepancy with a zero-flow floor. Sum owned entities only. Keep algebraic residual, physical global budget and optional cell flux diagnostics distinct: continuous FEM does not automatically have HMFEM's cellwise local conservation.
 

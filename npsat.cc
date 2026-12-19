@@ -88,6 +88,9 @@ int main (int argc, char **argv){
             else{
                 //CLI.Debug_Prop();
                 NPSAT<_DIM> npsat(AQprop);
+                // Mesh inspection mode deliberately returns before flow setup,
+                // solving, saving solutions or particle tracking.
+                if (AQprop.print_mesh_exit) return 0;
                 if (AQprop.solver_param.load_solution <=0)
                     npsat.solve_refine();
                 if (AQprop.part_param.bDoParticleTracking > 0)

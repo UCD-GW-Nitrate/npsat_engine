@@ -28,8 +28,11 @@ already exist for a solve. The example README gives the `mkdir` command.
 | --- | --- |
 | `Geometry.Type`, `BoxDims`, `BoxLLP`, `MeshFileName`, `Top`, `Bottom` | BOX/FILE geometry; top/bottom reference interpolation masters |
 | `Discretization.Nxyz` | Positive integer cell counts; the INI adapter generates Nz+1 vertical coordinates if Vertical is empty |
-| `Discretization.Vertical` | Inline increasing list from 0 to 1; BOX requires Nz+1 entries. File-valued vertical distributions are not implemented in the INI adapter |
-| `Refinement.Initial/Wells/Streams/Top` | Existing v1 refinement settings; other v1 refinement controls live under FEM |
+| `Discretization.Vertical` | Inline increasing list from 0 to 1, applied to BOX and FILE layer elevations. BOX requires Nz+1 entries. File-valued vertical distributions are not implemented in the INI adapter |
+| `Refinement.Initial` | Global refinement levels, default 1 |
+| `Refinement.Wells/Streams/Top/Dirichlet/GHB/Neumann` | Local preparation passes for each target, defaults 1 |
+| `Refinement.TopDepth` | Face-neighbor layers beyond top cells, default 1 |
+| `Refinement.WellMinScreenLength/WellMinScreenCellFraction` | Strict overlap threshold is min(length, fraction times local cell height), defaults 0.5 and 0.1 |
 | `Properties.Kxy`, `Properties.Kz` | Horizontal and vertical conductivity masters; absent Kz follows Kxy |
 | `FEM.Ky`, `FEM.Porosity` | Optional distinct y conductivity; required porosity master. KY-only anisotropy uses Kxy for Kz |
 | `Sources.Rch_Data`, `Rch_factor` | Recharge master and multiplier, applied once by existing assembly |
@@ -44,10 +47,14 @@ already exist for a solve. The example README gives the `mkdir` command.
 | `Simulation.Nsteps` | Positive metadata; only one selected stress is solved |
 | `Simulation.Delta_time_file`, `Properties.Sy/Ss`, `IC.Head` | Accepted inactive steady metadata. Supplied files are read/validated; storage and initial-head evolution are not assembled |
 | `FEM.MeshIterations` | Existing solve/elevation-update cycles, not transient steps; default 1 |
-| `FEM.MaxRefinements` | Existing refinement-loop limit; default 0 |
 | `FEM.WellModel` | Default mnw: geometry can be validated, but solving with wells is refused until milestone 3. Choose legacy explicitly to apply the existing simple-well assembly |
 | `Solver.System_tol`, `System_iterations` | Positive relative tolerance and CG iteration limit. The latter now actually controls SolverControl |
-| `Output.Prefix`, `Print_vtk`, `Print_initial_mesh` | Existing output controls; formats unchanged |
+| `Output.Prefix`, `Print_vtk` | Flow output prefix and solution-output switch |
+| `Output.Print_initial_mesh` | Initial prepared mesh, VTK in serial or VTU/PVTU in MPI |
+| `Output.Print_mesh_with_prop` | Prepared mesh with sampled properties and boundary indicators (VTU/PVTU) |
+| `Output.Print_mesh_exit` | Prepare and export mesh then exit before flow system setup, solve or tracing |
+| `Output.Save_ichnos_data`, `Ichnos_format`, `Ichnos_points_per_cell`, `Ichnos_write_graph` | Final Redist/Ichnos velocity and graph export, v2 binary contract |
+| `Output.Velocity_write_batch_size`, `Ichnos_write_max_attempts`, `Ichnos_write_retry_delay_seconds` | Rank writer throttling, bounded readback/rewrite attempts and delay |
 | `Tracing.*` | Existing tracing parameters mapped without changing its algorithm; disabled by default for INI flow runs |
 
 Most numerical defaults follow v1, not v2. Use the printed schema and set
@@ -55,6 +62,39 @@ important choices explicitly when comparing solvers. Do not pass the full v2
 solver/nonlinear/checkpoint configuration into v1: unknown keys are errors.
 Likewise, v2 rejects the FEM/Tracing sections. This deliberate distinction
 prevents silently accepting features that are not implemented.
+
+## Initial mesh preparation
+
+All refinement takes place before the first solve. Global levels are applied
+first, followed by local passes marking the union of well-screen, stream,
+top-neighborhood and specified boundary targets. deal.II can add refinement
+to satisfy mesh regularity. Set each refinement count to zero to disable that
+target. The defaults now match v2 (1), so old coarse INI cases should explicitly
+set all seven counts to 0. TopDepth=0 still marks top cells when Top is positive.
+The legacy FEM adaptive keys MaxRefinements, TopFraction, BottomFraction,
+MinElementSize and BoundaryRefinement have been removed from the INI schema.
+
+For unconfined flow, MeshIterations controls the number of solves. Between
+solves only vertex elevations are updated from the solved top surface and
+original relative elevations. Mesh connectivity and cell count are fixed.
+Confined flow performs one solve.
+
+Mesh inspection can run with MNW geometry before MNW assembly is available.
+The property dataset is named Prefix_mesh_properties.pvtu with one VTU piece
+per rank (including serial). The plain mesh uses Prefix_init_mesh.vtk for
+serial execution and Prefix_init_mesh.pvtu with pieces for MPI.
+Use Print_mesh_with_prop=1 and Print_mesh_exit=1. The output includes recharge,
+kx/ky/kz, sy/ss (zero if absent), porosity, boundary_id, boundary_kind,
+individual recharge/Dirichlet/GHB/Neumann flags and values, and proc_id.
+Boundary kind is -1 interior, 0 ordinary boundary, 1 recharge, 2 Dirichlet,
+3 GHB, 4 Neumann; the largest kind takes precedence at corners. The output uses
+cell-local nodal samples, so individual face flags can be inspected without
+MPI-dependent averaging at shared corners. Print_mesh_exit alone writes the
+plain mesh when neither output switch is set.
+
+See [the Ichnos export documentation](ichnos_export.md) for all output
+defaults, the exact binary field layout, physical velocity reconstruction
+and downstream compatibility tests.
 
 ## Time columns and interpolation
 

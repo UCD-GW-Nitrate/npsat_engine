@@ -13,6 +13,18 @@
 #include "BC/dirichlet_bc.h"
 
 
+// Shared v2 Redist/Ichnos output controls. The writer is opt-in because it
+// constructs a separate tracking velocity cloud and graph after the final solve.
+struct IchnosExportOptions {
+    bool enabled = false;
+    bool write_graph = true;
+    std::string format = "ascii";
+    unsigned int points_per_cell = 1;
+    unsigned int batch_size = 16;
+    unsigned int max_attempts = 3;
+    unsigned int retry_delay_seconds = 10;
+};
+
 struct Directories{
 public:
     std::string input;
@@ -44,22 +56,6 @@ struct SolverParameters{
     //! the volumes to make sure they are equal. (if that's important for the application)
     double rch_multiplier = 1.0;
 
-};
-
-//! RefinementParameters is a struct with parameters that control the mesh refinements
-struct RefinementParameters{
-
-    //! Specifies the maximum number of refinements
-    int MaxRefinement;
-
-    //!  This is the top fraction of the refinement criterion. (See deal documentation)
-    double TopFraction;
-
-    //! This is the bottom fraction of the refinement criterion (See deal documentation)
-    double BottomFraction;
-
-    //! Any element with size smaller that MinElementSize will not be further refined
-    double MinElementSize;
 };
 
 /*!
@@ -197,7 +193,14 @@ public:
     unsigned int                    N_top_refinements;
 
     //! The number of initial refinements of all boundaries except the top which is controled by the N_top_refinements
-    unsigned int                    N_Bnd_refinements;
+    unsigned int                    N_Bnd_refinements = 0; // legacy PRM only
+    unsigned int                    top_refinement_depth = 0;
+    unsigned int                    dirichlet_refinements = 0;
+    unsigned int                    ghb_refinements = 0;
+    unsigned int                    neumann_refinements = 0;
+    double                          well_min_screen_length = 0.5;
+    double                          well_min_screen_cell_fraction = 0.1;
+    bool                            confined = false;
 
     //! A vector that defines the vertical discretization of the aquifer. The size of the vector defines the number of the layers,
     //! while the distribution is dictated by the values. The values should range between 0 and 1. For example a vector 0 0.2 0.4 0.6 0.8 1
@@ -226,6 +229,11 @@ public:
     //! Saves the mesh after the initial refinement or after loading to a vtk file.
     //! The name of the file is #sim_prefix + _init_mesh.vtk
     int                             print_init_mesh;
+    bool                            print_mesh_with_prop = false;
+    bool                            print_mesh_exit = false;
+    IchnosExportOptions              ichnos;
+    // Optional storage data are sampled for mesh visualization only.
+    std::shared_ptr<npsat_flow::InterpInterface<dim>> specific_yield, specific_storage;
 
     //! The dbg_scale_x scales the x y coordinates. This is used for debuging only when the mesh data are printed for
     //! visualization with software such as Houdini, as very large coordinates are not handled well.
@@ -309,7 +317,6 @@ public:
 
 
     //! Holds the Refinements parameters
-    RefinementParameters                refine_param;
 
     //! Holds the Particle tracking parameters
     ParticleParameters                  part_param;

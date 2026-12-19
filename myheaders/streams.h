@@ -177,13 +177,18 @@ public:
     * is added accordinlgy to the RHS vector system_rhs
     *
     *
-    * \param system_rhs Right hand side vector
+    * \param system_rhs Solve RHS after applying full constraints
+    * \param reaction_rhs Load retaining Dirichlet test functions
+    * \param hanging_constraints Hanging-node constraints for reaction assembly
+    * \return Globally reduced signed applied stream rate
     * \param dof_handler is the typical deal dof_handler
     * \param fe is the typical deal FE_Q
     * \param constraints is the typical deal constraint matrix
     * \param top_boundary_ids is a list of ids that correspond to the top faces
     */
-    void add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+    double add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+                           TrilinosWrappers::MPI::Vector& reaction_rhs,
+                           const AffineConstraints<double>& hanging_constraints,
                            const DoFHandler<dim>& dof_handler,
                            const FE_Q<dim>& fe,
                            const AffineConstraints<double>& constraints,
@@ -517,14 +522,16 @@ bool Streams<dim>::get_stream_recharge(std::vector<double>& xc,
 
 
 template <int dim>
-void Streams<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+double Streams<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+                                      TrilinosWrappers::MPI::Vector& reaction_rhs,
+                                      const AffineConstraints<double>& hanging_constraints,
                                      const DoFHandler<dim>& dof_handler,
                                      const FE_Q<dim>& fe,
                                      const AffineConstraints<double>& constraints,
                                      std::vector<int> top_boundary_ids,
                                      int my_rank, int n_proc, MPI_Comm mpi_communicator){
     if (N_seg == 0)
-        return;
+        return 0.0;
 
     std::vector<int> v_nmb;
     if (dim == 3){
@@ -535,7 +542,7 @@ void Streams<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
     }
     else{
         std::cout << "You cannot use Streams in other than 3D problem" << std::endl;
-        return;
+        return 0.0;
     }
 
     Triangulation<dim-1> tria;
@@ -608,6 +615,10 @@ void Streams<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
                     constraints.distribute_local_to_global(cell_rhs_streams,
                                                            local_dof_indices,
                                                            system_rhs);
+                    // Reuse the physical cell load for the reaction system, which
+                    // eliminates hanging nodes but retains Dirichlet test functions.
+                    hanging_constraints.distribute_local_to_global(cell_rhs_streams,
+                                                                  local_dof_indices, reaction_rhs);
                 }
             }
         }
@@ -617,64 +628,43 @@ void Streams<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
     sum_scalar<double>(SUMA_AREA, n_proc, mpi_communicator, MPI_DOUBLE);
     if (my_rank == 0)
         std::cout << "\t Q_streams = " << QSTRM << " and AREA = " << SUMA_AREA << std::endl;
+    return QSTRM;
 }
 
 template <int dim>
-void Streams<dim>::flag_cells_for_refinement(parallel::distributed::Triangulation<dim>& triangulation){
+void Streams<dim>::flag_cells_for_refinement(parallel::distributed::Triangulation<dim>& triangulation)
+{
+    if (!streamIndex || dim != 3) return;
+    const unsigned int top = GeometryInfo<dim>::faces_per_cell-1;
 
-    //ine_Tree stream_tree;
-    //stream_tree.insert(stream_triangles.begin(), stream_triangles.end());
-
-    unsigned int i_face = GeometryInfo<dim>::faces_per_cell - 1;
-
-    typename parallel::distributed::Triangulation<dim>::active_cell_iterator
-    cell = triangulation.begin_active(),
-    endc = triangulation.end();
-    for (; cell!=endc; ++cell){
-        if (cell->is_locally_owned()){
-            if(cell->face(i_face)->at_boundary()){
-                std::vector<double> xface(GeometryInfo<dim>::vertices_per_face);
-                std::vector<double> yface(GeometryInfo<dim>::vertices_per_face);
-                for (unsigned int jj = 0; jj < GeometryInfo<dim>::vertices_per_face; ++jj){
-                    xface[jj] = cell->face(i_face)->vertex(jj)[0];
-                    yface[jj] = cell->face(i_face)->vertex(jj)[1];
-                }
-
-                Point<dim> cell_barycenter = cell->barycenter();
-                // Search for river segments near this cell
-                const double query_pt[2] = {cell_barycenter[0], cell_barycenter[1]};
-                std::vector<nanoflann::ResultItem<size_t, double> > ret_matches;
-                nanoflann::SearchParameters params;
-                const int nMatches = streamIndex->radiusSearch(
-                        &query_pt[0], diameter_search, ret_matches, params);
-                bool tf = false;
-                if (nMatches > 0){
-                    for (int i = 0; i < nMatches; ++i){
-                        double d_xc, d_yc;
-                        try {
-                            double area = polyXpoly(xface, yface,
-                                                    Xpoly[ret_matches[i].first],
-                                                    Ypoly[ret_matches[i].first],
-                                                    d_xc, d_yc);
-                            if (area > 0.1){
-                                tf = true;
-                                break;
-                            }
-                        } catch (...){
-                            std::cout << "Boost failed to find intersection" << std::endl;
-                        }
-                    }
-                }
-                if (tf){
-                    cell->set_refine_flag ();
-                }
+    // Mark a cell only when its projected top polygon has positive stream
+    // intersection area. A center-only radius misses short streams near a
+    // corner of a large cell; include the cell diameter and a conservative
+    // bound on the largest stream polygon diameter in the search.
+    for (const auto &cell : triangulation.active_cell_iterators()) {
+        if (!cell->is_locally_owned() || !cell->face(top)->at_boundary()) continue;
+        const unsigned int order[] = {0, 1, 3, 2};
+        std::vector<double> xface, yface;
+        for (unsigned int v : order) {
+            xface.push_back(cell->face(top)->vertex(v)[0]);
+            yface.push_back(cell->face(top)->vertex(v)[1]);
+        }
+        const auto center = cell->center();
+        const double query[2] = {center[0], center[1]};
+        const double radius = cell->diameter() + std::sqrt(diameter_search)/0.6;
+        std::vector<nanoflann::ResultItem<size_t, double>> matches;
+        streamIndex->radiusSearch(query, radius*radius, matches, nanoflann::SearchParameters());
+        for (const auto &match : matches) {
+            double xcenter, ycenter;
+            const double area = polyXpoly(xface, yface, Xpoly[match.first],
+                                         Ypoly[match.first], xcenter, ycenter);
+            // Same positive-area tolerance as v2's polygon intersection.
+            if (area > 1e-8) {
+                cell->set_refine_flag();
+                break;
             }
         }
     }
 }
-
-
-
-
 
 #endif // STREAMS_H

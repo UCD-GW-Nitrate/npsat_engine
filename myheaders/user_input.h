@@ -82,7 +82,14 @@ public:
     bool print_config = false;
     bool ini_input = false;
     bool read_ini_file(AquiferProperties<dim>& AQprop);
-    template<class Reader> bool read_options(AquiferProperties<dim>& AQprop, Reader &prm);
+    struct ModelFiles {
+        std::string top, bottom, kx, ky, kz, porosity, recharge, wells, streams;
+    };
+    template<class Reader> bool read_options(AquiferProperties<dim>& aq, Reader &prm, ModelFiles &files);
+    bool read_model_files(AquiferProperties<dim>& aq, const ModelFiles &files);
+    void read_ini_data(AquiferProperties<dim>& aq, npsat_input::FlowOptions &options);
+    void print_selected_config(const AquiferProperties<dim>& aq, const npsat_input::FlowOptions &options,
+                               const npsat_flow::DirichletBoundary<dim>& boundary);
 
     //! This is a vector that holds the entity ids to gather via the gather process
     std::vector<int> EntityIDs;
@@ -542,9 +549,9 @@ void CL_arguments<dim>::declare_parameters(){
     //+++++++++++++++++++++++++++++++++++++++++
     prm.enter_subsection("H. Refinement Parameters ============================");
     {
-        prm.declare_entry("a Max refinements iterations", "5", Patterns::Integer(0,30),
+        prm.declare_entry("a Max refinements iterations", "0", Patterns::Integer(0,30),
                           "a----------------------------------\n"
-                          "Number of maximum refinement cycles during a simulation");
+                          "Deprecated: must be zero; topology is prepared before the solve");
 
         prm.declare_entry("b Top fraction", "0.15", Patterns::Double(0,1),
                           "b----------------------------------\n"
@@ -774,12 +781,15 @@ bool CL_arguments<dim>::read_param_file(AquiferProperties<dim>&  AQprop){
     AQprop.main_param_file = param_file;
 
     prm.parse_input(param_file);
-    return read_options(AQprop, prm);
+    ModelFiles files;
+    return read_options(AQprop, prm, files) && read_model_files(AQprop, files);
 }
 
 template<int dim>
 template<class Reader>
-bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm) {
+bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm, ModelFiles &files) {
+    // Map scalar values and remember the physical filenames. File I/O is
+    // performed after this stage, using the initialized model parameters.
 
 
 
@@ -810,25 +820,6 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
     }
     prm.leave_subsection ();
 
-    if (do_gather){
-        // Now that we know the input path read the gather entities if npsat runs in gather mode
-        bool tf = is_input_a_scalar(entity_arg);
-        if (tf){
-            int NEntities = dealii::Utilities::string_to_int(entity_arg);
-            EntityIDs.clear();
-            EntityIDs.resize(NEntities);
-            for (int ii = 0; ii < NEntities; ++ii)
-                EntityIDs[ii] = ii;
-        }
-        else{
-            if(!get_entity_ids_from_file(input_dir+entity_arg)){
-                return false;
-            }
-
-        }
-    }
-
-
     //+++++++++++++++++++++++++++++++++++++++++
     // GEOMETRY
     //+++++++++++++++++++++++++++++++++++++++++
@@ -851,11 +842,11 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
             prm.enter_subsection("B. Case FILE =---=---=---=---=---=---=---=---=---");
             {
                 AQprop.input_mesh_file = prm.get("a Input mesh file");
-                AQprop.input_mesh_file = input_dir + AQprop.input_mesh_file;
+                AQprop.input_mesh_file = npsat_flow::resolve_relative_path(input_dir, AQprop.input_mesh_file);
 
                 AQprop.rel_elev_file = prm.get("b Relative elevation file");
                 if (!AQprop.rel_elev_file.empty()){
-                    AQprop.rel_elev_file = input_dir + AQprop.rel_elev_file;
+                    AQprop.rel_elev_file = npsat_flow::resolve_relative_path(input_dir, AQprop.rel_elev_file);
                     AQprop.use_rel_elev_file = true;
                 }
                 else{
@@ -870,13 +861,8 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
 
         prm.enter_subsection("C. Common parameters =---=---=---=---=---=---=---");
         {
-            std::string temp_name = prm.get("a Top elevation function");
-            AQprop.top_elevation = std::make_shared<npsat_flow::InterpInterface<dim>>();
-            AQprop.top_elevation->read_master_file(temp_name, 1.0, MPI_COMM_WORLD, input_dir);
-
-            temp_name = prm.get("b Bottom elevation function");
-            AQprop.bottom_elevation = std::make_shared<npsat_flow::InterpInterface<dim>>();
-            AQprop.bottom_elevation->read_master_file(temp_name, 1.0, MPI_COMM_WORLD, input_dir);
+            files.top = prm.get("a Top elevation function");
+            files.bottom = prm.get("b Bottom elevation function");
 
             AQprop.xy_thres = prm.get_double("c x-y threshold");
             AQprop.z_thres = prm.get_double("d z threshold");
@@ -912,7 +898,8 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
 
         AQprop.N_top_refinements = prm.get_integer("f Top Refinement");
 
-        AQprop.N_Bnd_refinements = prm.get_integer("g Remaining Boundaries Refinement");
+        if (!AQprop.shared_flow_input)
+            AQprop.N_Bnd_refinements = prm.get_integer("g Remaining Boundaries Refinement");
 
 
         if (temp_str != ""){
@@ -933,7 +920,6 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
     {
         AQprop.dirichlet_file_names = prm.get("a Dirichlet file name");
         AQprop.ghb_file_name = "";
-        AQprop.neumann_file_name = prm.get("d Neumann Conditions");
     }
     prm.leave_subsection ();
 
@@ -943,61 +929,10 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
     //+++++++++++++++++++++++++++++++++++++++++
     prm.enter_subsection("E Aquifer Properties ================================");
     {
-        // KX hydraulic conductivity
-        AQprop.HydraulicConductivity.resize(dim);
-        AQprop.HKuse.resize(dim,false);
-        std::string temp_name = prm.get("a Hydraulic Conductivity KX");
-        AQprop.HydraulicConductivity[0] = std::make_shared<npsat_flow::InterpInterface<dim>>();
-        AQprop.HydraulicConductivity[0]->read_master_file(temp_name, 1.0, MPI_COMM_WORLD, input_dir);
-        AQprop.HKuse[0] = true;
-
-        //KZ Hydraulic Conductivity
-        std::string KZ_file = prm.get("c Hydraulic Conductivity KZ");
-        if (KZ_file != ""){
-            AQprop.HydraulicConductivity[dim-1] = std::make_shared<npsat_flow::InterpInterface<dim>>();
-            AQprop.HydraulicConductivity[dim-1]->read_master_file(KZ_file, 1.0, MPI_COMM_WORLD, input_dir);
-            AQprop.HKuse[dim-1] = true;
-        }
-
-        if (dim == 3){
-            //KY Hydraulic Conductivity
-            std::string KY_file = prm.get("b Hydraulic Conductivity KY");
-            if (KY_file != ""){
-                AQprop.HydraulicConductivity[1] = std::make_shared<npsat_flow::InterpInterface<dim>>();
-                AQprop.HydraulicConductivity[1]->read_master_file(KY_file, 1.0, MPI_COMM_WORLD, input_dir);
-                AQprop.HKuse[1] = true;
-            }
-        }
-
-        { // Set up the hydraulic conductivity tensor function
-            if (dim == 2){
-                if (AQprop.HKuse[1] == false)
-                    AQprop.HK_function = new ConductivityFunction<dim>(AQprop.HydraulicConductivity[0]);
-                else
-                   AQprop.HK_function = new ConductivityFunction<dim>(AQprop.HydraulicConductivity[0],
-                                                                   AQprop.HydraulicConductivity[1]);
-            }
-            else if (dim == 3){
-                if (AQprop.HKuse[1] == false && AQprop.HKuse[2] == false)
-                    AQprop.HK_function = new ConductivityFunction<dim>(AQprop.HydraulicConductivity[0]);
-                else if(AQprop.HKuse[1] == false && AQprop.HKuse[2] == true)
-                    AQprop.HK_function = new ConductivityFunction<dim>(AQprop.HydraulicConductivity[0],
-                                                                   AQprop.HydraulicConductivity[2]);
-                else if(AQprop.HKuse[1] == true && AQprop.HKuse[2] == false)
-                    AQprop.HK_function = new ConductivityFunction<dim>(AQprop.HydraulicConductivity[0],
-                                                                   AQprop.HydraulicConductivity[1],
-                                                                   AQprop.HydraulicConductivity[0]);
-                else if(AQprop.HKuse[1] == true && AQprop.HKuse[2] == true)
-                    AQprop.HK_function = new ConductivityFunction<dim>(AQprop.HydraulicConductivity[0],
-                                                                   AQprop.HydraulicConductivity[1],
-                                                                   AQprop.HydraulicConductivity[2]);
-            }
-        }
-
-        //Porosity
-        std::string por_file = prm.get("d Porosity");
-        AQprop.Porosity = std::make_shared<npsat_flow::InterpInterface<dim>>();
-        AQprop.Porosity->read_master_file(por_file, 1.0, MPI_COMM_WORLD, input_dir);
+        files.kx = prm.get("a Hydraulic Conductivity KX");
+        files.ky = prm.get("b Hydraulic Conductivity KY");
+        files.kz = prm.get("c Hydraulic Conductivity KZ");
+        files.porosity = prm.get("d Porosity");
     }
     prm.leave_subsection ();
 
@@ -1007,26 +942,12 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
     //+++++++++++++++++++++++++++++++++++++++++
     prm.enter_subsection("F. Sources & Sinks ==================================");
     {
-        // Diffuse Recharge
-        std::string temp_name = prm.get("a Groundwater recharge");
-        AQprop.GroundwaterRecharge = std::make_shared<npsat_flow::InterpInterface<dim>>();
-        AQprop.GroundwaterRecharge->read_master_file(temp_name, 1.0, MPI_COMM_WORLD, input_dir);
-
-
-        //Read Rivers
-        std::string stream_file = prm.get("b Stream recharge");
-        if (stream_file != ""){
-            stream_file = input_dir + stream_file;
-            AQprop.have_streams = AQprop.streams.read_streams(stream_file);
-        }
-
-        // Read Wells
-        std::string well_file = prm.get("c Wells");
-        if (well_file != ""){
-            well_file = input_dir + well_file;
-            AQprop.have_wells = AQprop.wells.read_wells(well_file);
-
-        }
+        files.recharge = prm.get("a Groundwater recharge");
+        files.streams = prm.get("b Stream recharge");
+        files.wells = prm.get("c Wells");
+        // The legacy PRM declaration lives in Sources & Sinks. Both paths
+        // now select the shared Neumann data file with the same grammar.
+        AQprop.neumann_file_name = prm.get("d Neumann Conditions");
 
         AQprop.solver_param.rch_multiplier = prm.get_double("e Recharge multiplier");
         AQprop.wells.well_multiplier = prm.get_double("f Well multiplier");
@@ -1048,15 +969,14 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
     prm.leave_subsection ();
 
 
-    prm.enter_subsection("H. Refinement Parameters ============================");
-    {
-        AQprop.refine_param.MaxRefinement = prm.get_integer("a Max refinements iterations");
-        AQprop.refine_param.TopFraction = prm.get_double("b Top fraction");
-        AQprop.refine_param.BottomFraction = prm.get_double("c Bottom fraction");
-        AQprop.refine_param.MinElementSize = prm.get_double("d Minimum element size");
+    // Legacy PRM files may still contain this section. Reject adaptive solve
+    // refinement explicitly; the INI schema no longer exposes these controls.
+    if (!AQprop.shared_flow_input) {
+        prm.enter_subsection("H. Refinement Parameters ============================");
+        AssertThrow(prm.get_integer("a Max refinements iterations") == 0,
+                    ExcMessage("Solution-based refinement has been removed."));
+        prm.leave_subsection();
     }
-    prm.leave_subsection ();
-
 
     //+++++++++++++++++++++++++++++++++++++++++
     // PARTICLE TRACKING
@@ -1092,7 +1012,7 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
         prm.enter_subsection("C. Particle Output configuration =---=---=---=---=---=");
         {
             std::string part_prefix = prm.get("a Particles Prefix");
-            if (AQprop.part_param.bDoParticleTracking == 1 && part_prefix.empty()){
+            if (!AQprop.print_mesh_exit && AQprop.part_param.bDoParticleTracking == 1 && part_prefix.empty()){
                 pcout << "I. Particle tracking->C. Particle Output configuration->a Particles Prefix: Is empty" << std::endl;
                 return false;
             }
@@ -1161,6 +1081,66 @@ bool CL_arguments<dim>::read_options(AquiferProperties<dim>& AQprop, Reader &prm
 }
 
 template<int dim>
+bool CL_arguments<dim>::read_model_files(AquiferProperties<dim>& aq, const ModelFiles &files) {
+    // Both entry points load the same interpolation masters. Optional
+    // tensor components default to Kx, and all masters resolve against Input.
+    if (do_gather){
+        // Now that we know the input path read the gather entities if npsat runs in gather mode
+        bool tf = is_input_a_scalar(entity_arg);
+        if (tf){
+            int NEntities = dealii::Utilities::string_to_int(entity_arg);
+            EntityIDs.clear();
+            EntityIDs.resize(NEntities);
+            for (int ii = 0; ii < NEntities; ++ii)
+                EntityIDs[ii] = ii;
+        }
+        else{
+            if(!get_entity_ids_from_file(input_dir+entity_arg)){
+                return false;
+            }
+
+        }
+    }
+
+
+    const auto master = [&](const std::string &filename) {
+        auto result = std::make_shared<npsat_flow::InterpInterface<dim>>();
+        result->read_master_file(filename, 1.0, mpi_communicator, aq.Dirs.input);
+        return result;
+    };
+    aq.top_elevation = master(files.top);
+    aq.bottom_elevation = master(files.bottom);
+    aq.Porosity = master(files.porosity);
+    aq.GroundwaterRecharge = master(files.recharge);
+    aq.HydraulicConductivity.resize(dim);
+    aq.HKuse.assign(dim, false);
+    aq.HydraulicConductivity[0] = master(files.kx);
+    aq.HKuse[0] = true;
+    if (!files.kz.empty()) {
+        aq.HydraulicConductivity[dim-1] = master(files.kz);
+        aq.HKuse[dim-1] = true;
+    }
+    if (dim == 3 && !files.ky.empty()) {
+        aq.HydraulicConductivity[1] = master(files.ky);
+        aq.HKuse[1] = true;
+    }
+    const auto &k = aq.HydraulicConductivity;
+    if (dim == 3 && aq.HKuse[1])
+        aq.HK_function = new ConductivityFunction<dim>(k[0], k[1], k[2] ? k[2] : k[0]);
+    else if (aq.HKuse[dim-1])
+        aq.HK_function = new ConductivityFunction<dim>(k[0], k[dim-1]);
+    else
+        aq.HK_function = new ConductivityFunction<dim>(k[0]);
+
+    // The INI source loader uses the shared geometry/rate pair instead.
+    if (!files.streams.empty())
+        aq.have_streams = aq.streams.read_streams(npsat_flow::resolve_relative_path(aq.Dirs.input, files.streams));
+    if (!files.wells.empty())
+        aq.have_wells = aq.wells.read_wells(npsat_flow::resolve_relative_path(aq.Dirs.input, files.wells));
+    return true;
+}
+
+template<int dim>
 bool CL_arguments<dim>::read_ini_file(AquiferProperties<dim>& aq) {
     npsat_input::FlowOptions options;
     options.read(param_file, mpi_communicator);
@@ -1172,15 +1152,42 @@ bool CL_arguments<dim>::read_ini_file(AquiferProperties<dim>& aq) {
     }
     aq.main_param_file = param_file;
     aq.shared_flow_input = true;
+    aq.confined = options.value<int>("Simulation.Confined") == 1;
+    aq.top_refinement_depth = options.value<int>("Refinement.TopDepth");
+    aq.dirichlet_refinements = options.value<int>("Refinement.Dirichlet");
+    aq.ghb_refinements = options.value<int>("Refinement.GHB");
+    aq.neumann_refinements = options.value<int>("Refinement.Neumann");
+    aq.well_min_screen_length = options.value<double>("Refinement.WellMinScreenLength");
+    aq.well_min_screen_cell_fraction = options.value<double>("Refinement.WellMinScreenCellFraction");
+    aq.print_mesh_with_prop = options.value<int>("Output.Print_mesh_with_prop") == 1;
+    aq.print_mesh_exit = options.value<int>("Output.Print_mesh_exit") == 1;
+    aq.ichnos.enabled = options.value<int>("Output.Save_ichnos_data") == 1;
+    aq.ichnos.format = npsat_input::FlowOptions::lower(options.value<std::string>("Output.Ichnos_format"));
+    aq.ichnos.points_per_cell = options.value<int>("Output.Ichnos_points_per_cell");
+    aq.ichnos.write_graph = options.value<int>("Output.Ichnos_write_graph") == 1;
+    aq.ichnos.batch_size = options.value<int>("Output.Velocity_write_batch_size");
+    aq.ichnos.max_attempts = options.value<int>("Output.Ichnos_write_max_attempts");
+    aq.ichnos.retry_delay_seconds = options.value<int>("Output.Ichnos_write_retry_delay_seconds");
     aq.stress_step = options.value<int>("Simulation.Start_step");
     aq.boundary_half_width = options.value<double>("BC.HalfWidth");
     aq.boundary_min_overlap = options.value<double>("BC.MinOverlap");
-    npsat_input::require(validate_only || options.sources.wells.empty() ||
-                        options.value<std::string>("FEM.WellModel") == "legacy",
-                        "MNW assembly is milestone 3. Use FEM.WellModel=legacy explicitly for comparison.");
-    if (!read_options(aq, options)) throw std::runtime_error("Invalid flow configuration");
+    ModelFiles files;
+    if (!read_options(aq, options, files)) return false;
     aq.ghb_file_name = options.value<std::string>("BC.GHB");
     aq.neumann_file_name = options.value<std::string>("BC.Neumann");
+    if (!read_model_files(aq, files)) return false;
+    read_ini_data(aq, options);
+    return true;
+}
+
+template<int dim>
+void CL_arguments<dim>::read_ini_data(AquiferProperties<dim>& aq, npsat_input::FlowOptions &options) {
+    // Read shared source records and pin all properties to the selected
+    // scenario before any grid or solver object is constructed.
+    options.read_source_files(mpi_communicator);
+    npsat_input::require(validate_only || aq.print_mesh_exit || options.sources.wells.empty() ||
+                        options.value<std::string>("FEM.WellModel") == "legacy",
+                        "MNW assembly is milestone 3. Use FEM.WellModel=legacy explicitly for comparison.");
     aq.top_elevation->select_steady_step(aq.stress_step);
     aq.bottom_elevation->select_steady_step(aq.stress_step);
     aq.Porosity->select_steady_step(aq.stress_step);
@@ -1210,6 +1217,10 @@ bool CL_arguments<dim>::read_ini_file(AquiferProperties<dim>& aq) {
             npsat_flow::InterpInterface<dim> unused;
             unused.read_master_file(options.value<std::string>(key), 1.0, mpi_communicator, aq.Dirs.input);
             unused.select_steady_step(aq.stress_step);
+            if (std::string(key) == "Properties.Sy")
+                aq.specific_yield = std::make_shared<npsat_flow::InterpInterface<dim>>(std::move(unused));
+            else if (std::string(key) == "Properties.Ss")
+                aq.specific_storage = std::make_shared<npsat_flow::InterpInterface<dim>>(std::move(unused));
         }
     }
     if (!options.value<std::string>("Simulation.Delta_time_file").empty()) {
@@ -1246,21 +1257,25 @@ bool CL_arguments<dim>::read_ini_file(AquiferProperties<dim>& aq) {
         aq.have_streams = aq.streams.read_streams(data, "validated shared stream data");
         npsat_input::require(aq.have_streams, "Cannot initialize stream geometry");
     }
-    if (print_config || validate_only) {
-        if (Utilities::MPI::this_mpi_process(mpi_communicator) == 0) options.print(std::cout);
-        Point<dim> sample;
-        if (aq.geomtype == "BOX")
-            for (unsigned d = 0; d < dim; ++d) sample[d] = aq.left_lower_point[d] + 0.5*aq.Length[d];
-        pcout << std::setprecision(17) << "Selected.Center.Top=" << aq.top_elevation->interpolate(sample, 0)
-              << "\nSelected.Center.Bottom=" << aq.bottom_elevation->interpolate(sample, 0)
-              << "\nSelected.Center.Kxy=" << aq.HydraulicConductivity[0]->interpolate(sample, 0)
-              << "\nSelected.Center.Recharge=" << aq.GroundwaterRecharge->interpolate(sample, 0) << '\n';
-        for (unsigned i = 0; i < boundary.get_parts().size(); ++i)
-            pcout << "Selected.Center.Dirichlet." << i << '='
-                  << boundary.get_parts()[i].interp->interpolate(sample, 0) << '\n';
-        pcout << "INPUT_VALIDATION_OK\n";
-    }
-    return true;
+    if (print_config || validate_only)
+        print_selected_config(aq, options, boundary);
+}
+
+template<int dim>
+void CL_arguments<dim>::print_selected_config(const AquiferProperties<dim>& aq,
+    const npsat_input::FlowOptions &options, const npsat_flow::DirichletBoundary<dim>& boundary) {
+    if (Utilities::MPI::this_mpi_process(mpi_communicator) == 0) options.print(std::cout);
+    Point<dim> sample;
+    if (aq.geomtype == "BOX")
+        for (unsigned d = 0; d < dim; ++d) sample[d] = aq.left_lower_point[d] + 0.5*aq.Length[d];
+    pcout << std::setprecision(17) << "Selected.Center.Top=" << aq.top_elevation->interpolate(sample, 0)
+          << "\nSelected.Center.Bottom=" << aq.bottom_elevation->interpolate(sample, 0)
+          << "\nSelected.Center.Kxy=" << aq.HydraulicConductivity[0]->interpolate(sample, 0)
+          << "\nSelected.Center.Recharge=" << aq.GroundwaterRecharge->interpolate(sample, 0) << '\n';
+    for (unsigned i = 0; i < boundary.get_parts().size(); ++i)
+        pcout << "Selected.Center.Dirichlet." << i << '='
+              << boundary.get_parts()[i].interp->interpolate(sample, 0) << '\n';
+    pcout << "INPUT_VALIDATION_OK\n";
 }
 
 template <int dim>

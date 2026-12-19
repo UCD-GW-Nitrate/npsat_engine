@@ -547,7 +547,10 @@ void GWFLOW<dim>::report_budget()
         1.0e-30, std::abs(budget_recharge) + std::abs(budget_wells) +
         std::abs(budget_streams) + std::abs(neumann_total) +
         std::abs(ghb_inflow) + std::abs(dirichlet_reaction));
-    if (my_rank == 0)
+    if (my_rank == 0) {
+        // Keep full precision in the conservation diagnostic without changing
+        // the stream formatting of solver logs in subsequent mesh iterations.
+        const std::streamsize previous_precision = std::cout.precision();
         std::cout << std::setprecision(16)
                   << "BUDGET Recharge=" << budget_recharge
                   << " Neumann=" << neumann_total
@@ -557,6 +560,8 @@ void GWFLOW<dim>::report_budget()
                   << " Streams=" << budget_streams
                   << " Imbalance=" << imbalance
                   << " Relative=" << std::abs(imbalance)/scale << std::endl;
+        std::cout.precision(previous_precision);
+    }
 }
 template <int dim>
 void GWFLOW<dim>::output(int iter, std::string output_file,
@@ -637,35 +642,16 @@ void GWFLOW<dim>::Simulate(int iter,                                     std::st
     setup_system();
 
 
-    wells.add_contributions(reaction_rhs,
-                            dof_handler,
-                            fe,
-                            hanging_constraints,
-                            HK,
-                            mpi_communicator);
-    reaction_rhs.compress(VectorOperation::add);
-    budget_wells = reaction_rhs.mean_value() * reaction_rhs.size();
-
-    streams.add_contributions(reaction_rhs,
-                              dof_handler,
-                              fe,
-                              hanging_constraints,
-                              top_boundary_ids, my_rank, n_proc, mpi_communicator);
-    reaction_rhs.compress(VectorOperation::add);
-    budget_streams =
-        reaction_rhs.mean_value() * reaction_rhs.size() - budget_wells;
-    wells.add_contributions(system_rhs,
-                            dof_handler,
-                            fe,
-                            constraints,
-                            HK,
-                            mpi_communicator);
-
-    streams.add_contributions(system_rhs,
-                              dof_handler,
-                              fe,
-                              constraints,
-                              top_boundary_ids, my_rank, n_proc, mpi_communicator);
+    // Geometry and quadrature for each source are evaluated exactly once.
+    // The full constraints build the solve RHS, while the hanging-only
+    // constraints retain loads at prescribed-head nodes for the reactions.
+    // Source routines return the MPI-reduced signed applied rates directly;
+    // no subtraction of two potentially large RHS sums is necessary.
+    budget_wells = wells.add_contributions(system_rhs, reaction_rhs,
+        hanging_constraints, dof_handler, fe, constraints, HK, mpi_communicator);
+    budget_streams = streams.add_contributions(system_rhs, reaction_rhs,
+        hanging_constraints, dof_handler, fe, constraints,
+        top_boundary_ids, my_rank, n_proc, mpi_communicator);
 
     assemble();
     solve();

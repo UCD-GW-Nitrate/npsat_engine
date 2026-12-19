@@ -79,6 +79,7 @@
 /examples/*
 # unignore the input template file
 !/examples/*.prm
+!/examples/steady_state_3d_example.ipynb
 # unignore the box2D example ----------box2D-----------
 !/examples/box2D
 #ignore all the content of the folder

@@ -19,3 +19,39 @@ and a lateral Neumann flux. Their exact linear head profiles and integrated
 budgets are checked by the test. The invalid cases cover top Neumann, overlapping
 boundary types, negative conductance, and a missing input file. Outputs belong in
 `output/` and are intentionally ignored.
+
+## Inspect the refined mesh
+
+The analytic fixtures explicitly disable refinement to keep their original
+coarse reference solutions. To inspect the mesh before solving, set the
+following values in a copy of an INI file.
+
+```ini
+[Refinement]
+Initial = 1
+Wells = 1
+Streams = 1
+Top = 1
+TopDepth = 1
+Dirichlet = 1
+GHB = 1
+Neumann = 1
+WellMinScreenLength = 0.5
+WellMinScreenCellFraction = 0.1
+
+[Output]
+Prefix = inspect
+Print_initial_mesh = 1
+Print_mesh_with_prop = 1
+Print_mesh_exit = 1
+```
+
+Open the mesh-properties PVTU in ParaView. It includes conductivity,
+porosity, storage metadata, recharge and boundary-condition indicators.
+The output directory must already exist. On 1-4 MPI ranks, the test driver
+creates isolated cases and verifies cell counts and mesh properties.
+
+```bash
+python3 tests/initial_mesh_tests.py --exe cmake-build-debug-wsl/npsat \
+  --output /tmp/npsat-initial-mesh --ranks 1-4
+```

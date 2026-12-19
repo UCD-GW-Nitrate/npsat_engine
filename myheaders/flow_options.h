@@ -64,6 +64,7 @@ public:
         schema.add_options()(key, po::value<double>()->default_value(initial), old);
     }
     void declare_options();
+    // Parse and validate scalar options before touching any physical data file.
     void read(const std::string &file, MPI_Comm comm) {
         std::string text;
         npsat_flow::read_text_file_mpi(file, comm, text);
@@ -75,9 +76,12 @@ public:
         input_path = npsat_flow::resolve_relative_path(main, value<std::string>("Paths.Input"));
         output_path = npsat_flow::resolve_relative_path(main, value<std::string>("Paths.Output"));
         require(!input_path.empty() && !output_path.empty(), "Resolved input/output paths must not be empty");
-        require(!input_path.empty() && !output_path.empty(), "Resolved input/output paths must not be empty");
         if (input_path.back() != '/') input_path += '/';
         if (output_path.back() != '/') output_path += '/';
+    }
+
+    // Only the data-loading stage opens the source geometry and rate tables.
+    void read_source_files(MPI_Comm comm) {
         const int step = value<int>("Simulation.Start_step");
         if (!value<std::string>("Sources.Well_Data").empty())
             sources.read_wells(path("Sources.Well_Data"), path("Sources.Well_Rates"), step, comm);
@@ -98,6 +102,12 @@ public:
         }
         require(in.eof(), key + ": invalid numeric list");
         return out;
+    }
+    // v2 accepts case-insensitive output mode names.
+    static std::string lower(std::string value) {
+        std::transform(value.begin(), value.end(), value.begin(),
+            [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        return value;
     }
     void validate() const {
         for (const auto &entry : types) {
@@ -144,10 +154,21 @@ public:
                 require(z.size() == static_cast<std::size_t>(list(value<std::string>("Discretization.Nxyz"), "Nxyz").back()) + 1,
                         "Vertical list must contain Nz+1 elevations for the shared cell-count convention");
         }
-        require(value<double>("FEM.TopFraction") >= 0 && value<double>("FEM.BottomFraction") >= 0 &&
-                value<double>("FEM.TopFraction") + value<double>("FEM.BottomFraction") <= 1,
-                "Invalid refinement fractions");
-        require(value<double>("FEM.MinElementSize") > 0, "Minimum element size must be positive");
+        require(value<double>("Refinement.WellMinScreenLength") >= 0 &&
+                value<double>("Refinement.WellMinScreenCellFraction") >= 0,
+                "Well screen overlap thresholds must be nonnegative");
+        const std::string ichnos_format = lower(value<std::string>("Output.Ichnos_format"));
+        require(ichnos_format == "ascii" || ichnos_format == "binary" || ichnos_format == "both",
+                "Output.Ichnos_format must be ascii, binary or both");
+        require(value<int>("Output.Ichnos_points_per_cell") == 1 ||
+                value<int>("Output.Ichnos_points_per_cell") == 8,
+                "Output.Ichnos_points_per_cell must be 1 or 8 (Gauss order 1 or 2)");
+        require(value<int>("Output.Velocity_write_batch_size") > 0 &&
+                value<int>("Output.Ichnos_write_max_attempts") > 0,
+                "Output.Velocity_write_batch_size and Output.Ichnos_write_max_attempts must be positive");
+        for (const char *key : {"Output.Print_initial_mesh", "Output.Print_mesh_with_prop", "Output.Print_mesh_exit",
+                               "Output.Save_ichnos_data", "Output.Ichnos_write_graph"})
+            require(value<int>(key) <= 1, std::string(key) + " must be 0 or 1");
         require(value<double>("BC.HalfWidth") > 0 && value<double>("BC.MinOverlap") >= 0,
                 "Invalid lateral matching tolerances");
         for (const char *key : {"FEM.XYThreshold", "FEM.ZThreshold", "FEM.TopRadius", "FEM.BottomRadius",

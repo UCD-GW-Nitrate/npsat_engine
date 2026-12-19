@@ -21,11 +21,11 @@ Generated mapping used by the Boost adapter. See `shared_flow_inputs.md` for sem
 | `h Radius for bottom` | `FEM.BottomRadius` | `1000` | double |
 | `a Nxyz` | `Discretization.Nxyz` | `10,10,3` | string |
 | `b Vertical discretization` | `Discretization.Vertical` | `` | string |
-| `c Initial Refinement` | `Refinement.Initial` | `0` | int |
-| `d Well Refinement` | `Refinement.Wells` | `0` | int |
-| `e Stream Refinement` | `Refinement.Streams` | `0` | int |
-| `f Top Refinement` | `Refinement.Top` | `0` | int |
-| `g Remaining Boundaries Refinement` | `FEM.BoundaryRefinement` | `0` | int |
+| `c Initial Refinement` | `Refinement.Initial` | `1` | int |
+| `d Well Refinement` | `Refinement.Wells` | `1` | int |
+| `e Stream Refinement` | `Refinement.Streams` | `1` | int |
+| `f Top Refinement` | `Refinement.Top` | `1` | int |
+| `g Remaining Boundaries Refinement` | Use `Refinement.Dirichlet/GHB/Neumann` | - | removed INI key |
 | `a Dirichlet file name` | `BC.Dirichlet` | `` | string |
 | `a Hydraulic Conductivity KX` | `Properties.Kxy` | `` | string |
 | `b Hydraulic Conductivity KY` | `FEM.Ky` | `` | string |
@@ -42,12 +42,6 @@ Generated mapping used by the Boost adapter. See `shared_flow_inputs.md` for sem
 | `b Solver tolerance` | `Solver.System_tol` | `1e-8` | double |
 | `c Max iterations` | `Solver.System_iterations` | `1000` | int |
 | `d Output details` | `FEM.AMGDetails` | `0` | int |
-
-`BC.GHB` has no legacy `.prm` field; the INI key directly selects the shared GHB part file.
-| `a Max refinements iterations` | `FEM.MaxRefinements` | `0` | int |
-| `b Top fraction` | `FEM.TopFraction` | `0.15` | double |
-| `c Bottom fraction` | `FEM.BottomFraction` | `0.01` | double |
-| `d Minimum element size` | `FEM.MinElementSize` | `1.0` | double |
 | `a Enable particle tracking` | `Tracing.EnableParticleTracking` | `0` | int |
 | `a Tracking method` | `Tracing.TrackingMethod` | `3` | int |
 | `b Step size` | `Tracing.StepSize` | `6` | double |
@@ -81,3 +75,21 @@ Generated mapping used by the Boost adapter. See `shared_flow_inputs.md` for sem
 | `b Print free surface point cloud` | `FEM.PrintFreeSurfacePointCloud` | `0` | int |
 | `c Domain Scale X` | `FEM.DomainScaleX` | `1000` | double |
 | `d Domain Scale Z` | `FEM.DomainScaleZ` | `500` | double |
+
+## Additional shared refinement and output options
+
+The initial-refinement keys TopDepth, Dirichlet, GHB and Neumann default to 1.
+WellMinScreenLength and WellMinScreenCellFraction default to 0.5 and 0.1.
+All are in the Refinement section. The adaptive FEM keys MaxRefinements,
+TopFraction, BottomFraction and MinElementSize have been removed. The INI
+BC.GHB field selects the shared GHB part file. Output.Print_mesh_with_prop
+and Output.Print_mesh_exit default to 0 and have no legacy PRM equivalents.
+
+## Redist/Ichnos output
+
+The shared Output.Save_ichnos_data (0), Ichnos_format (ascii),
+Ichnos_points_per_cell (1, or 8 for Gauss order 2),
+Velocity_write_batch_size (16), Ichnos_write_max_attempts (3),
+Ichnos_write_retry_delay_seconds (10) directly select the v2-style exporter.
+Ichnos_format also supports both; Ichnos_write_graph (1) is an additional
+v1 switch. See [the complete contract](ichnos_export.md).

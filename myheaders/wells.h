@@ -230,14 +230,19 @@ public:
 
     /*!
     * \brief add_contributions add the contributions from the wells to the right hand size vector
-    * \param system_rhs this is the right hand size vector
+    * \param system_rhs Solve RHS, with full Dirichlet and hanging-node constraints
+    * \param reaction_rhs Original load condensed with hanging nodes only
+    * \param hanging_constraints Hanging-node constraints used for reactions
+    * \return Globally reduced signed applied pumping/injection rate
     * \param dof_handler
     * \param fe
     * \param constraints
     * \param hydraulic_conductivity
     * \param mpi_communicator
     */
-    void add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+    double add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+                           TrilinosWrappers::MPI::Vector& reaction_rhs,
+                           const AffineConstraints<double>& hanging_constraints,
                             const DoFHandler<dim>& dof_handler,
                             const FE_Q<dim>& fe,
                             const AffineConstraints<double>& constraints,
@@ -248,7 +253,8 @@ public:
      * \brief flag_cells_for_refinement flags for refinement the elements that are intersected by a well
      * \param triangulation
      */
-    void flag_cells_for_refinement(parallel::distributed::Triangulation<dim>& 	triangulation);
+    void flag_cells_for_refinement(parallel::distributed::Triangulation<dim>& triangulation,
+                                   double min_screen_length, double min_screen_cell_fraction);
 
     /*!
      * \brief distribute_particles Distributes the particles around all wells of the domain
@@ -386,7 +392,9 @@ bool Well_Set<dim>::read_wells(std::string base_filename)
 }
 
 template <int dim>
-void Well_Set<dim>::flag_cells_for_refinement(parallel::distributed::Triangulation<dim>& triangulation){
+void Well_Set<dim>::flag_cells_for_refinement(parallel::distributed::Triangulation<dim>& triangulation,
+                                               double min_screen_length, double min_screen_cell_fraction){
+    if (wells.empty()) return;
     Triangulation<dim-1> tria;
     initTria<dim>(tria);
 
@@ -452,32 +460,25 @@ void Well_Set<dim>::flag_cells_for_refinement(parallel::distributed::Triangulati
 
                 double well_TPF = itw->second.top[dim-1];
                 double well_BPF = itw->second.bottom[dim-1];
-                bool cell_flaged = false;
-                if  (well_BPF < z_bot && well_TPF > z_top){
-                    cell->set_refine_flag ();
-                    cell_flaged = true;
-                }
-                if  (well_BPF > z_bot && well_TPF < z_top){
-                    cell->set_refine_flag ();
-                    cell_flaged = true;
-                }
-                if (well_BPF < z_bot && well_TPF < z_top && well_TPF > z_bot){
-                    cell->set_refine_flag ();
-                    cell_flaged = true;
-                }
-                if (well_BPF > z_bot && well_BPF < z_top && well_TPF > z_top){
-                    cell->set_refine_flag ();
-                    cell_flaged = true;
-                }
-                if (cell_flaged)
+                // Use the same clipped screen length and minimum threshold as
+                // v2. A screen that merely touches a layer contributes no overlap.
+                const double overlap = std::min(well_TPF, z_top) -
+                                       std::max(well_BPF, z_bot);
+                const double threshold = std::min(min_screen_length,
+                    min_screen_cell_fraction * std::max(0.0, z_top-z_bot));
+                if (overlap > threshold) {
+                    cell->set_refine_flag();
                     break;
+                }
             }
         }
     }
 }
 
 template <int dim>
-void Well_Set<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+double Well_Set<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
+                                      TrilinosWrappers::MPI::Vector& reaction_rhs,
+                                      const AffineConstraints<double>& hanging_constraints,
                                       const DoFHandler<dim>& dof_handler,
                                       const FE_Q<dim>& fe,
                                       const AffineConstraints<double>& constraints,
@@ -485,7 +486,7 @@ void Well_Set<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
                                       MPI_Comm mpi_communicator){
 
     if (Nwells == 0)
-        return;
+        return 0.0;
 
     int my_rank = Utilities::MPI::this_mpi_process(mpi_communicator);
     int n_proc = Utilities::MPI::n_mpi_processes(mpi_communicator);
@@ -773,6 +774,10 @@ void Well_Set<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
                         constraints.distribute_local_to_global(cell_rhs_wells,
                                                                local_dof_indices,
                                                                system_rhs);
+                        // Reuse the physical cell load for the reaction system, which
+                        // eliminates hanging nodes but retains Dirichlet test functions.
+                        hanging_constraints.distribute_local_to_global(cell_rhs_wells,
+                                                                      local_dof_indices, reaction_rhs);
                     }
                 }
             }
@@ -801,6 +806,7 @@ void Well_Set<dim>::add_contributions(TrilinosWrappers::MPI::Vector& system_rhs,
         itw->second.mid_point.clear();
         itw->second.well_cells.clear();
     }
+    return Qwell_total;
 }
 
 

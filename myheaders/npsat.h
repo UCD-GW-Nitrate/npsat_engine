@@ -18,7 +18,8 @@
 //#include <deal.II/lac/constraint_matrix.h>
 #include <deal.II/lac/affine_constraints.h>
 
-#include <deal.II/numerics/error_estimator.h>
+#include <deal.II/grid/grid_tools.h>
+#include <deal.II/fe/fe_dgq.h>
 
 #include <random>
 #include <ostream>
@@ -57,19 +58,13 @@ public:
     //! The solve method starts the simulation
     //void solve();
 
-    //! The solve_refine method every iteration first solve and the refines the mesh according to the
-    //! error criteria
+    //! Solve on fixed connectivity; unconfined iterations move elevations.
     void solve_refine();
-
-    //! This method does the actuall refinement and all the required actions that are associated with
-    //! such as transfer the refinement to other processors etc.
-    void do_refinement();
-
-    void do_refinement1();
 
     void particle_tracking();
 
     void printVelocityField(ConductivityFunction<dim> &HK_function, bool graph);
+    void save_ichnos_data(const ConductivityFunction<dim> &conductivity);
 
     void printGWrecharge(npsat_flow::InterpolationFunction<dim> &RCH_function);
 
@@ -97,10 +92,6 @@ private:
     AffineConstraints<double>                   mesh_constraints;
     //mix_mesh<dim-1>                             top_grid;
     //mix_mesh<dim-1>                             bottom_grid;
-    PointVectorCloud                            topCloud;
-    std::shared_ptr<pointVector_kd_tree>        topCloudIndex;
-    PointVectorCloud                            botCloud;
-    std::shared_ptr<pointVector_kd_tree>        botCloudIndex;
     std::shared_ptr<npsat_flow::ScatteredSpatialInterpolant<dim>>             newTopFnc;
 
 
@@ -124,17 +115,25 @@ private:
 
     void make_grid();
     //void create_dim_1_grids();
-    void create_top_bot_functions();
     void create_top_scatter_func();
-    void flag_cells_for_refinement();
+    void read_boundary_data();
+    void assign_boundary_data();
+    void refine_initial_mesh();
+    void mark_top_neighborhood();
+    void reset_reference_elevation();
+    void synchronize_mesh_vertices();
+    void write_parallel_mesh(DataOut<dim> &data, const std::string &prefix);
+    void write_initial_mesh();
+    void write_mesh_properties();
     void print_mesh();
     void save();
     void load();
     void read_Particles_from_file(std::vector<Streamline<dim> > &Streamlines);
-    bool meshConform = false;
 
     void UpdateNonConformingElevation();
-    bool useSolution2UpdateMesh = false;
+    // False during initial geometry construction; true only when the solved
+    // water table supplies the new top elevation. This never changes topology.
+    bool update_elevation_from_head = false;
 };
 
 template <int dim>
@@ -166,309 +165,67 @@ NPSAT<dim>::~NPSAT(){
     mesh_struct.folder_Path = AQProps.Dirs.output;
 }
 
-template <int dim>
-void NPSAT<dim>::make_grid(){
-    //int my_rank = Utilities::MPI::this_mpi_process(mpi_communicator);
-    AquiferGrid::GridGenerator<dim> gg(AQProps);
-    gg.make_grid(triangulation);
-
-    // Load solution
-    if (AQProps.solver_param.load_solution > 0){
-
-        load();
-        mesh_struct.move_vertices(mesh_dof_handler, mesh_vertices);
-
-        if (AQProps.print_init_mesh >0){
-            std::ofstream out (AQProps.Dirs.output + AQProps.sim_prefix + "_init_mesh_" + Utilities::int_to_string(my_rank,4) + ".vtk");
-            GridOut grid_out;
-            grid_out.write_ucd(triangulation, out);
-        }
-        return;
-    }
-
-    // Refine uniformly if it is requested
-    if (AQProps.N_init_refinement > 0){
-        triangulation.refine_global(AQProps.N_init_refinement);
-    }
-
-    if (!meshConform){
-        UpdateNonConformingElevation();
-    }
-
-
-    if (meshConform){
-        // set display scales only during debuging
-        mesh_struct.dbg_set_scales(AQProps.dbg_scale_x, AQProps.dbg_scale_z);
-        mesh_struct.prefix = "iter0";
-        mesh_struct.updateMeshStruct(mesh_dof_handler,
-                                     mesh_fe,
-                                     mesh_constraints,
-                                     mesh_locally_owned,
-                                     mesh_locally_relevant,
-                                     mesh_vertices,
-                                     distributed_mesh_vertices,
-                                     mesh_Offset_vertices,
-                                     distributed_mesh_Offset_vertices,
-                                     mpi_communicator, pcout);
-
-        //npsat_flow::InterpolationFunction<dim> top_function(AQProps.top_elevation);
-        //npsat_flow::InterpolationFunction<dim> bottom_function(AQProps.bottom_elevation);
-        //double test = top_function.value(Point<dim>(550,0));
-
-        mesh_struct.compute_initial_elevations(AQProps.top_elevation, AQProps.bottom_elevation);
-
-        mesh_struct.updateMeshElevation(mesh_dof_handler,
-                                        triangulation,
-                                        mesh_constraints,
-                                        mesh_vertices,
-                                        distributed_mesh_vertices,
-                                        mesh_Offset_vertices,
-                                        distributed_mesh_Offset_vertices,
-                                        mpi_communicator,
-                                        pcout);
-    }
-
-
-
-
-    unsigned int count_refinements = 0;
-    while (true){
-        pcout << "-------Refinement Iteration : " << count_refinements << std::endl;
-        bool done_wells = false;
-        bool done_streams = false;
-        bool done_top = false;
-        bool done_bnds = false;
-
-
-        if (count_refinements < AQProps.N_well_refinement){
-            AQProps.wells.flag_cells_for_refinement(triangulation);
-        }
-        else
-            done_wells = true;
-
-        if(count_refinements < AQProps.N_streams_refinement){
-            AQProps.streams.flag_cells_for_refinement(triangulation);
-        }
-        else
-            done_streams = true;
-
-        if (count_refinements >= AQProps.N_top_refinements){
-            done_top = true;
-        }
-        if (count_refinements >= AQProps.N_Bnd_refinements){
-            done_bnds = true;
-        }
-        if (!done_top || !done_bnds){
-            refineTop<dim>(triangulation, !done_top, !done_bnds);
-        }
-
-
-
-        if (done_wells && done_streams && done_top && done_bnds)
-            break;
-
-        do_refinement1();
-
-        if (!meshConform){
-            UpdateNonConformingElevation();
-        }
-        else{
-            mesh_struct.updateMeshStruct(mesh_dof_handler,
-                                         mesh_fe,
-                                         mesh_constraints,
-                                         mesh_locally_owned,
-                                         mesh_locally_relevant,
-                                         mesh_vertices,
-                                         distributed_mesh_vertices,
-                                         mesh_Offset_vertices,
-                                         distributed_mesh_Offset_vertices,
-                                         mpi_communicator, pcout);
-            mesh_struct.compute_initial_elevations(AQProps.top_elevation, AQProps.bottom_elevation);
-
-            mesh_struct.updateMeshElevation(mesh_dof_handler,
-                                            triangulation,
-                                            mesh_constraints,
-                                            mesh_vertices,
-                                            distributed_mesh_vertices,
-                                            mesh_Offset_vertices,
-                                            distributed_mesh_Offset_vertices,
-                                            mpi_communicator,
-                                            pcout);
-        }
-
-
-        count_refinements++;
-    }
-
-    // Prepare dirichlet Boudnary Conditions
-    DirBC.set_lateral_matching_tolerances(AQProps.boundary_half_width, AQProps.boundary_min_overlap);
-    DirBC.read_data(AQProps.dirichlet_file_names, 1.0, mpi_communicator, 17, AQProps.Dirs.input);
-    if (AQProps.shared_flow_input)
-        for (const auto &part : DirBC.get_parts()) part.interp->select_steady_step(AQProps.stress_step);
-
-    GHBBoundaries.set_lateral_matching_tolerances(AQProps.boundary_half_width,
-                                                   AQProps.boundary_min_overlap);
-    GHBBoundaries.read_data(AQProps.ghb_file_name, 1.0, 1.0, mpi_communicator,
-                            1000, AQProps.Dirs.input);
-    for (const auto &part : GHBBoundaries.get_parts()) {
-        part.head_interp->select_steady_step(AQProps.stress_step);
-        part.conductance_interp->select_steady_step(AQProps.stress_step);
-    }
-    NeumannBoundaries.set_lateral_matching_tolerances(AQProps.boundary_half_width,
-                                                       AQProps.boundary_min_overlap);
-    NeumannBoundaries.read_data(AQProps.neumann_file_name, 1.0, mpi_communicator,
-                                2000, AQProps.Dirs.input);
-    if (AQProps.shared_flow_input)
-        NeumannBoundaries.select_steady_step(AQProps.stress_step);
-    if (AQProps.print_init_mesh >0){
-        std::ofstream out (AQProps.Dirs.output + AQProps.sim_prefix + "_init_mesh_" + Utilities::int_to_string(my_rank,4) + ".vtk");
-        GridOut grid_out;
-        grid_out.write_ucd(triangulation, out);
-    }
-}
+// Mesh preparation, refinement and diagnostic output are implemented separately
+// from the flow driver to keep topology changes confined to initialization.
+#include "initial_mesh.h"
+#include "ichnos_export.h"
 
 template<int dim>
-void NPSAT<dim>::UpdateNonConformingElevation() {
-    //{
-    //    std::ofstream out("Pre_init_mesh.vtk");
-    //    GridOut grid_out;
-    //    grid_out.write_ucd(triangulation, out);
-    //}
-
-    const MappingQ1<dim> mapping;
+void NPSAT<dim>::UpdateNonConformingElevation()
+{
+    // At entry, vertex z contains the reference fraction scaled by 100.
+    // The deformed elevation interpolates from bottom to the input surface
+    // (initialization) or the most recent solved water table (unconfined).
     mesh_dof_handler.distribute_dofs(mesh_fe);
-    pcout << "Distribute mesh dofs..." << mesh_dof_handler.n_dofs() << std::endl << std::flush;
-    MPI_Barrier(mpi_communicator);
     mesh_locally_owned = mesh_dof_handler.locally_owned_dofs();
-    DoFTools::extract_locally_relevant_dofs (mesh_dof_handler, mesh_locally_relevant);
-    //std::cout << "IsHere 1" << std::endl;
-
-    mesh_vertices.reinit (mesh_locally_owned, mesh_locally_relevant, mpi_communicator);
+    DoFTools::extract_locally_relevant_dofs(mesh_dof_handler, mesh_locally_relevant);
+    mesh_vertices.reinit(mesh_locally_owned, mesh_locally_relevant, mpi_communicator);
+    mesh_Offset_vertices.reinit(mesh_locally_owned, mesh_locally_relevant, mpi_communicator);
     distributed_mesh_vertices.reinit(mesh_locally_owned, mpi_communicator);
-    mesh_Offset_vertices.reinit (mesh_locally_owned, mesh_locally_relevant, mpi_communicator);
     distributed_mesh_Offset_vertices.reinit(mesh_locally_owned, mpi_communicator);
-
-    //std::cout << "IsHere 2" << std::endl;
-
-    const std::vector<Point<dim> > mesh_support_points
-            = mesh_fe.base_element(0).get_unit_support_points();
-
-    FEValues<dim> fe_mesh_points (mapping,
-                                  mesh_fe,
-                                  mesh_support_points,
-                                  update_quadrature_points);
 
     mesh_constraints.clear();
     mesh_constraints.reinit(mesh_locally_relevant);
     DoFTools::make_hanging_node_constraints(mesh_dof_handler, mesh_constraints);
     mesh_constraints.close();
-    //std::cout << "IsHere 3" << std::endl;
 
-    std::map<int, PZ<dim>> dofZnew;
-    typename std::map<int, PZ<dim>>::iterator itpz;
-    std::vector<unsigned int> cell_dof_indices (mesh_fe.dofs_per_cell);
-
-    for (const auto &cell : mesh_dof_handler.active_cell_iterators()){
-        if (cell->is_locally_owned()){
-            bool print_this_cell = false;
-            //if (Point<dim>(322356, 3.98326e+06, 100).distance(cell->center()) < 10) {
-            //    print_this_cell = true;
-            //    std::cout << my_rank << "----------------" << std::endl;
-            //}
-            fe_mesh_points.reinit(cell);
-            cell->get_dof_indices (cell_dof_indices);
-            for (unsigned int idof = 0; idof < mesh_fe.base_element(0).dofs_per_cell; ++idof){
-                PZ<dim> pz;
-
-                unsigned int support_point_index = mesh_fe.component_to_system_index(0, idof);
-                int current_dof = static_cast<int>(cell_dof_indices[support_point_index]);
-                itpz = dofZnew.find(current_dof);
-                if (itpz != dofZnew.end()){
-                    //std::cout << "DOF:" << itpz->first << ": " << itpz->second.p << " | " << itpz->second.Znew << std::endl;
-                    continue;
-                }
-
-                pz.p = fe_mesh_points.quadrature_point(idof);
-                double PointTop;
-
-                if (useSolution2UpdateMesh){
-                    PointTop = newTopFnc->interpolate(pz.p, 0);
-                }
-                else{
-                    PointTop = AQProps.top_elevation->interpolate(pz.p, 0);
-                }
-
-                double PointBot = AQProps.bottom_elevation->interpolate(pz.p, 0);
-                double newElev = PointTop * pz.p[dim-1]/100.0 + PointBot*(1 - pz.p[dim-1]/100.0);
-                double dz = newElev - pz.p[dim-1];
-
-                distributed_mesh_Offset_vertices[cell_dof_indices[support_point_index]] = dz;
-                distributed_mesh_vertices[cell_dof_indices[support_point_index]] = newElev;
-                pz.Znew = newElev;
-                dofZnew.insert(std::pair<int, PZ<dim>> (current_dof, pz) );
-            }
+    std::set<types::global_dof_index> visited;
+    for (const auto &cell : mesh_dof_handler.active_cell_iterators()) {
+        if (!cell->is_locally_owned()) continue;
+        for (unsigned int v = 0; v < GeometryInfo<dim>::vertices_per_cell; ++v) {
+            const auto idx = cell->vertex_dof_index(v, 0);
+            if (!mesh_locally_owned.is_element(idx) || !visited.insert(idx).second) continue;
+            const auto &point = cell->vertex(v);
+            const double top = update_elevation_from_head ? newTopFnc->interpolate(point, 0)
+                                                    : AQProps.top_elevation->interpolate(point, 0);
+            const double bottom = AQProps.bottom_elevation->interpolate(point, 0);
+            const double fraction = point[dim-1]/100.0;
+            const double elevation = bottom + fraction*(top-bottom);
+            distributed_mesh_vertices[idx] = elevation;
+            distributed_mesh_Offset_vertices[idx] = elevation-point[dim-1];
         }
     }
 
-    MPI_Barrier(mpi_communicator);
-    // The compress sends the data to the processors that owns the data
-//distributed_mesh_vertices.compress(VectorOperation::add);
-//distributed_mesh_Offset_vertices.compress(VectorOperation::insert);
-    //std::cout << "IsHere 4" << std::endl;
-
-    //mesh_constraints.distribute(distributed_mesh_Offset_vertices);
-    mesh_Offset_vertices = distributed_mesh_Offset_vertices;
-
-    //mesh_constraints.distribute(distributed_mesh_vertices);
+    // Constrain the elevations and displacements consistently. Hanging nodes
+    // must stay on the coarse face so adjacent cells share the same geometry.
+    distributed_mesh_vertices.compress(VectorOperation::insert);
+    distributed_mesh_Offset_vertices.compress(VectorOperation::insert);
+    mesh_constraints.distribute(distributed_mesh_vertices);
+    mesh_constraints.distribute(distributed_mesh_Offset_vertices);
     mesh_vertices = distributed_mesh_vertices;
-    //std::cout << "IsHere 5" << std::endl;
-
-    for (const auto &cell : mesh_dof_handler.active_cell_iterators()){
-        if (cell->is_locally_owned()){
-            for (unsigned int vertex_no = 0; vertex_no < GeometryInfo<dim>::vertices_per_cell; ++vertex_no){
-                Point<dim> &v=cell->vertex(vertex_no);
-                //std::cout << v << " | ";
-                v(dim - 1) = mesh_vertices(cell->vertex_dof_index(vertex_no, 0));
-                //std::cout << v << std::endl;
-            }
-        }
-    }
-
-    //std::cout << "IsHere 6" << std::endl;
-    //{
-    //    std::ofstream out("Post_init_mesh.vtk");
-    //    GridOut grid_out;
-    //    grid_out.write_ucd(triangulation, out);
-    //}
+    mesh_Offset_vertices = distributed_mesh_Offset_vertices;
+    for (const auto &cell : mesh_dof_handler.active_cell_iterators())
+        if (cell->is_locally_owned())
+            for (unsigned int v = 0; v < GeometryInfo<dim>::vertices_per_cell; ++v)
+                cell->vertex(v)[dim-1] = mesh_vertices(cell->vertex_dof_index(v,0));
+    synchronize_mesh_vertices();
 }
 
 template <int dim>
 void NPSAT<dim>::solve_refine(){
 
-    // Create a hydraulic conductivity function
-    ConductivityFunction<dim>* HK_function = 0;
-    if (dim == 2){
-        if (AQProps.HKuse[1] == false)
-            HK_function = new ConductivityFunction<dim>(AQProps.HydraulicConductivity[0]);
-        else
-            HK_function = new ConductivityFunction<dim>(AQProps.HydraulicConductivity[0],
-                                                    AQProps.HydraulicConductivity[1]);
-    }
-    else if (dim == 3){
-        if (AQProps.HKuse[1] == false && AQProps.HKuse[2] == false)
-            HK_function = new ConductivityFunction<dim>(AQProps.HydraulicConductivity[0]);
-        else if(AQProps.HKuse[1] == false && AQProps.HKuse[2] == true)
-            HK_function = new ConductivityFunction<dim>(AQProps.HydraulicConductivity[0],
-                                                    AQProps.HydraulicConductivity[2]);
-        else if(AQProps.HKuse[1] == true && AQProps.HKuse[2] == false)
-            HK_function = new ConductivityFunction<dim>(AQProps.HydraulicConductivity[0],
-                                                    AQProps.HydraulicConductivity[1],
-                                                    AQProps.HydraulicConductivity[0]);
-        else if(AQProps.HKuse[1] == true && AQProps.HKuse[2] == true)
-            HK_function = new ConductivityFunction<dim>(AQProps.HydraulicConductivity[0],
-                                                    AQProps.HydraulicConductivity[1],
-                                                    AQProps.HydraulicConductivity[2]);
-    }
+    // The input stage already constructed the selected conductivity tensor.
+    ConductivityFunction<dim> *HK_function = AQProps.HK_function;
 
     npsat_flow::InterpolationFunction<dim> GR_funct(AQProps.GroundwaterRecharge);
 
@@ -477,25 +234,14 @@ void NPSAT<dim>::solve_refine(){
     printing_flags.print_vtk = AQProps.print_solution_vtk;
     printing_flags.print_velocity = AQProps.print_velocity_cloud;
     printing_flags.print_BND = AQProps.print_bnd_cond;
-    useSolution2UpdateMesh = true;
 
 
 
-    for (int iter = 0; iter < AQProps.solver_param.NonLinearIter ; ++iter){
+    for (int iter = 0; iter < (AQProps.confined ? 1 : AQProps.solver_param.NonLinearIter); ++iter){
         pcout << "|----------- Iteration : " << iter << " -------------|" << std::endl;
 
-        DirBC.assign_to_triangulation(triangulation, dirichlet_boundary);
-        dirichlet_boundary = DirBC.get_function_map();
-        GHBBoundaries.assign_to_triangulation(triangulation);
-        NeumannBoundaries.assign_to_triangulation(triangulation);
-        top_boundary_ids.assign(1, GeometryInfo<dim>::faces_per_cell - 1);
-        bottom_boundary_ids.assign(1, GeometryInfo<dim>::faces_per_cell - 2);
-        for (const auto &part : DirBC.get_parts()) {
-            if (part.kind == npsat_flow::BoundaryKind::TOP)
-                top_boundary_ids.push_back(part.boundary_id);
-            if (part.kind == npsat_flow::BoundaryKind::BOT)
-                bottom_boundary_ids.push_back(part.boundary_id);
-        }
+        assign_boundary_data();
+        pcout << "MESH_SOLVE cells=" << triangulation.n_global_active_cells() << std::endl;
         GWFLOW<dim> gw(mpi_communicator,
                        dof_handler,
                        fe,
@@ -514,69 +260,21 @@ void NPSAT<dim>::solve_refine(){
                     AQProps.Dirs.output + AQProps.sim_prefix,
                     triangulation, AQProps.wells, AQProps.streams, printing_flags);
 
-        //gw.Simulate_refine(iter,
-        //                AQProps.Dirs.output + AQProps.sim_prefix,
-        //                triangulation, AQProps.wells /*,
-        //                SourceSinks::Streams&                      streams*/,
-        //                AQProps.refine_param.TopFraction, AQProps.refine_param.BottomFraction);
-
-
-        if (iter < AQProps.solver_param.NonLinearIter - 1){
-            pcout << "      Updating Mesh ..." <<std::endl;
+        // A confined model has a fixed geometry. For unconfined flow the
+        // latest head defines the free surface. Recover the original relative
+        // elevations and move only z; never execute refinement in this loop.
+        if (!AQProps.confined && iter + 1 < AQProps.solver_param.NonLinearIter) {
+            pcout << "Updating mesh elevations on fixed connectivity..." << std::endl;
             newTopFnc.reset();
-            if (!meshConform) {
-                create_top_scatter_func();
-            }
-            else
-                create_top_bot_functions();
-
-            //create_dim_1_grids();
-            if (iter < AQProps.refine_param.MaxRefinement)
-                flag_cells_for_refinement();
-            do_refinement1();
-
-            if (!meshConform){
-                UpdateNonConformingElevation();
-            }
-            else{
-                mesh_struct.prefix = "iter" + std::to_string(iter);
-                mesh_struct.updateMeshStruct(mesh_dof_handler,
-                                             mesh_fe,
-                                             mesh_constraints,
-                                             mesh_locally_owned,
-                                             mesh_locally_relevant,
-                                             mesh_vertices,
-                                             distributed_mesh_vertices,
-                                             mesh_Offset_vertices,
-                                             distributed_mesh_Offset_vertices,
-                                             mpi_communicator, pcout);
-                MPI_Barrier(mpi_communicator);
-                //mesh_struct.assign_top_bottom(top_grid, bottom_grid, pcout, mpi_communicator);
-                mesh_struct.assign_top_bottom(topCloud, topCloudIndex,
-                                              AQProps.top_cloud_param.Power,
-                                              AQProps.top_cloud_param.Radius,
-                                              botCloud, botCloudIndex,
-                                              AQProps.bot_cloud_param.Power,
-                                              AQProps.bot_cloud_param.Radius,
-                                              AQProps.top_cloud_param.Threshold,
-                                              pcout, mpi_communicator);
-                MPI_Barrier(mpi_communicator);
-                mesh_struct.updateMeshElevation(mesh_dof_handler,
-                                                triangulation,
-                                                mesh_constraints,
-                                                mesh_vertices,
-                                                distributed_mesh_vertices,
-                                                mesh_Offset_vertices,
-                                                distributed_mesh_Offset_vertices,
-                                                mpi_communicator,
-                                                pcout);
-            }
-
-            MPI_Barrier(mpi_communicator);
-            //print_mesh();
-
+            create_top_scatter_func();
+            update_elevation_from_head = true;
+            reset_reference_elevation();
+            UpdateNonConformingElevation();
         }
     }
+
+    // Export only the final solved geometry and head field.
+    if (AQProps.ichnos.enabled) save_ichnos_data(*HK_function);
 
     if (AQProps.solver_param.save_solution > 0)
         save();
@@ -595,124 +293,7 @@ void NPSAT<dim>::solve_refine(){
 
 }
 
-/*
-template <int dim>
-void NPSAT<dim>::create_dim_1_grids(){
-    pcout << "Create 2D grids..." << std::endl << std::flush;
-    top_grid.reset();
-    bottom_grid.reset();
-    std::vector<double> new_old_elev(2);
 
-    int point_counter_top = 0;
-    int point_counter_bottom = 0;
-    std::vector<int>	tempcell;
-    std::vector<int>ind;
-    tempcell.clear(); ind.clear();
-    if (dim == 2){
-        tempcell.resize(2);
-        ind.resize(2);
-        ind.resize(2);
-        ind[0]=0; ind[1]=1;
-    }
-    else if (dim == 3){
-        tempcell.resize(4);
-        ind.resize(4);
-        ind[0]=0; ind[1]=1; ind[2]=3; ind[3]=2;
-    }
-
-    QTrapez<dim-1> face_trapez_formula; // In trapezoid quadrature the quadrature points coincide with the cell vertices
-    FEFaceValues<dim> fe_face_values(fe, face_trapez_formula, update_values);
-    std::vector< double > values(face_trapez_formula.size());
-    typename DoFHandler<dim>::active_cell_iterator
-    cell = dof_handler.begin_active(),
-    endc = dof_handler.end();
-    for (; cell!=endc; ++cell){
-        if (cell->is_locally_owned()){// || cell->is_ghost()
-            for (unsigned int face=0; face<GeometryInfo<dim>::faces_per_cell; ++face){
-                if(cell->face(face)->at_boundary()){
-                    bool is_top = false;
-                    bool is_bottom = false;
-                    for (unsigned int ibnd = 0; ibnd < top_boundary_ids.size(); ++ibnd){
-                        if (static_cast<int>(cell->face(face)->boundary_id()) == top_boundary_ids[ibnd]){
-                            is_top = true;
-                            break;
-                        }
-                    }
-                    if (!is_top){
-                        for (unsigned int ibnd = 0; ibnd < bottom_boundary_ids.size(); ++ibnd){
-                            if (static_cast<int>(cell->face(face)->boundary_id()) == bottom_boundary_ids[ibnd]){
-                                is_bottom = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (is_top){
-                        fe_face_values.reinit (cell, face);
-                        fe_face_values.get_function_values(locally_relevant_solution, values);
-                        for (unsigned int ii = 0; ii < face_trapez_formula.size(); ++ii){
-                            Point<dim> temp_point_dim = cell->face(face)->vertex(ii);
-                            Point<dim-1> temp_point_dim_1;// this is the point projected in dim-1 dimension
-                            for (unsigned int kk = 0; kk < dim-1; ++kk){
-                                temp_point_dim_1[kk] =temp_point_dim[kk];
-                            }
-
-                            int id = is_point_in_list<dim-1>(temp_point_dim_1, top_grid.P, 1e-3);
-                            if (id < 0){
-                                top_grid.add_point(temp_point_dim_1);
-                                new_old_elev[0] = values[ii];
-                                new_old_elev[1] = temp_point_dim[dim-1];
-                                top_grid.data_point.push_back(new_old_elev);
-                                tempcell[static_cast<unsigned int>(ind[ii])] = point_counter_top;
-                                point_counter_top++;
-                            }
-                            else{
-                                tempcell[static_cast<unsigned int>(ind[ii])] = id;
-                            }
-                        }
-                        top_grid.add_element(tempcell);
-
-                    }
-                    else if (is_bottom){
-                        for (unsigned int ii = 0; ii < face_trapez_formula.size(); ++ii){
-                            Point<dim> temp_point_dim = cell->face(face)->vertex(ii);
-                            Point<dim-1> temp_point_dim_1;// this is the point projected in dim-1 dimension
-                            for (unsigned int kk = 0; kk < dim-1; ++kk){
-                                temp_point_dim_1[kk] =temp_point_dim[kk];
-                            }
-
-                            int id = is_point_in_list<dim-1>(temp_point_dim_1, bottom_grid.P, 1e-3);
-                            if (id < 0){
-                                //if (std::abs(temp_point_dim_1[0]-4250.0) < 0.1 && std::abs(temp_point_dim_1[1]-2250.0) < 0.1){
-                                //    std::cout << "@$#%&$#%&^@%$&@#%$&#@%$ Rank " << my_rank << " has found point 4250,2250" << std::endl;
-                                //}
-                                bottom_grid.add_point(temp_point_dim_1);
-                                bottom_grid.data_point.push_back(std::vector<double>(1,temp_point_dim[dim-1]));
-                                tempcell[static_cast<unsigned int>(ind[ii])] = point_counter_bottom;
-                                point_counter_bottom++;
-                            }
-                            else{
-                                tempcell[static_cast<unsigned int>(ind[ii])] = id;
-                            }
-                        }
-                        bottom_grid.add_element(tempcell);
-                    }
-                }
-            }
-        }
-    }
-
-    top_grid.Np = top_grid.P.size();
-    top_grid.Nel = top_grid.MSH.size();
-    bottom_grid.Np = bottom_grid.P.size();
-    bottom_grid.Nel = bottom_grid.MSH.size();
-    //std::cout << "Rank " << my_rank << " has (" << top_grid.Np << "," << top_grid.Nel << ") top and (" << bottom_grid.Np << "," << bottom_grid.Nel << ") bottom" << std::endl;
-
-    //for (unsigned int i = 0; i < top_grid.Np; ++i){
-    //    std::cout << "R( " << my_rank << "): " << top_grid.P[i] << " -> " << top_grid.data_point[i][0] << std::endl;
-    //}
-}
-*/
 
 template<int dim>
 void NPSAT<dim>::create_top_scatter_func(){
@@ -855,346 +436,6 @@ void NPSAT<dim>::create_top_scatter_func(){
 
     newTopFnc = std::make_shared<npsat_flow::ScatteredSpatialInterpolant<dim>>(npsat_flow::InterpRegion2D<dim>());
     newTopFnc->set_surface_data(topPoints, Elements);
-}
-
-template<int dim>
-void NPSAT<dim>::create_top_bot_functions(){
-    unsigned int my_rank = Utilities::MPI::this_mpi_process(mpi_communicator);
-    unsigned int n_proc = Utilities::MPI::n_mpi_processes(mpi_communicator);
-
-    std::map<int,std::pair<Point<dim>, double> > topPoints;
-    std::map<int,Point<dim> > botPoints;
-    typename std::map<int,std::pair<Point<dim>, double> >::iterator itTop;
-    typename std::map<int,Point<dim> >::iterator itBot;
-
-    QTrapez<dim-1> face_trapez_formula;
-    FEFaceValues<dim> fe_face_values(fe, face_trapez_formula, update_values);
-    std::vector< double > values(face_trapez_formula.size());
-    std::vector<unsigned int> face_dof_indices(fe.dofs_per_face);
-    typename DoFHandler<dim>::active_cell_iterator
-    cell = dof_handler.begin_active(),
-    endc = dof_handler.end();
-    for (; cell!=endc; ++cell){
-        if (cell->is_locally_owned()){
-            unsigned int iface = GeometryInfo<dim>::faces_per_cell-1;
-            if(cell->face(iface)->at_boundary()){
-                // This is top face
-                fe_face_values.reinit (cell, iface);
-                cell->face(iface)->get_dof_indices(face_dof_indices);
-                fe_face_values.get_function_values(locally_relevant_solution, values);
-                for (unsigned int ii = 0; ii < face_trapez_formula.size(); ++ii){
-                    itTop = topPoints.find(face_dof_indices[ii]);
-                    if (itTop == topPoints.end()){
-                        Point<dim> temp_point_dim = cell->face(iface)->vertex(ii);
-                        topPoints.insert(std::pair<int, std::pair<Point<dim>, double> >
-                                                 (face_dof_indices[ii],
-                                                 std::pair<Point<dim>, double>(temp_point_dim, values[ii])));
-                    }
-                }
-            }
-            iface = GeometryInfo<dim>::faces_per_cell-2;
-            if(cell->face(iface)->at_boundary()){
-                // This is bottom face
-                cell->face(iface)->get_dof_indices(face_dof_indices);
-                fe_face_values.reinit (cell, iface);
-                fe_face_values.get_function_values(locally_relevant_solution, values);
-                for (unsigned int ii = 0; ii < face_trapez_formula.size(); ++ii){
-                    itBot = botPoints.find(face_dof_indices[ii]);
-                    if (itBot == botPoints.end()){
-                        Point<dim> temp_point_dim = cell->face(iface)->vertex(ii);
-                        botPoints.insert(std::pair<int, Point<dim>>(face_dof_indices[ii], temp_point_dim));
-                    }
-                }
-            }
-        }
-    }
-    std::cout << "Rank: " << my_rank << " has: " << topPoints.size() << " top and: " << botPoints.size() << " bottom" << std::endl;
-
-    if (n_proc > 1){
-        MPI_Barrier(mpi_communicator);
-        // Next we have to send the points to every other processor
-        std::vector<int> top_Number_Points;
-        std::vector<std::vector<int>> doftop(n_proc);
-        std::vector<std::vector<double>> xtop(n_proc);
-        std::vector<std::vector<double>> ytop(n_proc);
-        std::vector<std::vector<double>> zold(n_proc);
-        std::vector<std::vector<double>> znew(n_proc);
-        for (itTop = topPoints.begin(); itTop != topPoints.end(); ++itTop){
-            doftop[my_rank].push_back(itTop->first);
-            xtop[my_rank].push_back(itTop->second.first[0]);
-            if (dim == 3){
-                ytop[my_rank].push_back(itTop->second.first[1]);
-                zold[my_rank].push_back(itTop->second.first[2]);
-            }
-            else if (dim == 2){
-                zold[my_rank].push_back(itTop->second.first[1]);
-            }
-            znew[my_rank].push_back(itTop->second.second);
-        }
-
-        std::vector<int> bot_Number_Points;
-        std::vector<std::vector<int>> dofbot(n_proc);
-        std::vector<std::vector<double>> xbot(n_proc);
-        std::vector<std::vector<double>> ybot(n_proc);
-        std::vector<std::vector<double>> zbot(n_proc);
-        for(itBot = botPoints.begin(); itBot != botPoints.end(); ++itBot){
-            dofbot[my_rank].push_back(itBot->first);
-            xbot[my_rank].push_back(itBot->second[0]);
-            if (dim == 3){
-                ybot[my_rank].push_back(itBot->second[1]);
-                zbot[my_rank].push_back(itBot->second[2]);
-            }
-            else if (dim == 2){
-                zbot[my_rank].push_back(itBot->second[1]);
-            }
-        }
-        MPI_Barrier(mpi_communicator);
-
-        // Send receive data for the top
-        Send_receive_size(static_cast<unsigned int>(doftop[my_rank].size()), n_proc, top_Number_Points, mpi_communicator);
-        Sent_receive_data<int>(doftop, top_Number_Points, my_rank, mpi_communicator, MPI_INT);
-        Sent_receive_data<double>(xtop, top_Number_Points, my_rank, mpi_communicator, MPI_DOUBLE);
-        if (dim == 3)
-            Sent_receive_data<double>(ytop, top_Number_Points, my_rank, mpi_communicator, MPI_DOUBLE);
-        Sent_receive_data<double>(zold, top_Number_Points, my_rank, mpi_communicator, MPI_DOUBLE);
-        Sent_receive_data<double>(znew, top_Number_Points, my_rank, mpi_communicator, MPI_DOUBLE);
-
-        // Send receive data for the bot
-        Send_receive_size(static_cast<unsigned int>(dofbot[my_rank].size()), n_proc, bot_Number_Points, mpi_communicator);
-        Sent_receive_data<int>(dofbot, bot_Number_Points, my_rank, mpi_communicator, MPI_INT);
-        Sent_receive_data<double>(xbot, bot_Number_Points, my_rank, mpi_communicator, MPI_DOUBLE);
-        if (dim == 3)
-            Sent_receive_data<double>(ybot, bot_Number_Points, my_rank, mpi_communicator, MPI_DOUBLE);
-        Sent_receive_data<double>(zbot, bot_Number_Points, my_rank, mpi_communicator, MPI_DOUBLE);
-
-        // Each processors will loop through the data sent from the other processors and get the ones
-        // that is missing
-        for (unsigned int i_proc = 0; i_proc < n_proc; ++i_proc){
-            if (i_proc == my_rank)
-                continue;
-            for (unsigned int i = 0; i < doftop[i_proc].size(); ++i){
-                itTop = topPoints.find(doftop[i_proc][i]);
-                if (itTop == topPoints.end()){
-                    Point<dim> temp_point_dim;
-                    temp_point_dim[0] = xtop[i_proc][i];
-                    if (dim == 3){
-                        temp_point_dim[1] = ytop[i_proc][i];
-                        temp_point_dim[2] = zold[i_proc][i];
-                    }
-                    else if (dim == 2){
-                        temp_point_dim[1] = zold[i_proc][i];
-                    }
-                    topPoints.insert(std::pair<int, std::pair<Point<dim>, double> >
-                                             (doftop[i_proc][i],
-                                              std::pair<Point<dim>, double>(
-                                                      temp_point_dim, znew[i_proc][i])));
-                }
-            }
-
-            for (unsigned int i = 0; i < dofbot[i_proc].size(); ++i){
-                itBot = botPoints.find(dofbot[i_proc][i]);
-                if (itBot == botPoints.end()){
-                    Point<dim> temp_point_dim;
-                    temp_point_dim[0] = xbot[i_proc][i];
-                    if (dim == 3){
-                        temp_point_dim[1] = ybot[i_proc][i];
-                        temp_point_dim[2] = zbot[i_proc][i];
-                    }
-                    else if (dim == 2){
-                        temp_point_dim[1] = zbot[i_proc][i];
-                    }
-                    botPoints.insert(std::pair<int, Point<dim>>(dofbot[i_proc][i], temp_point_dim));
-                }
-            }
-        }
-    }
-    MPI_Barrier(mpi_communicator);
-    std::cout << "Rank: " << my_rank << " has: " << topPoints.size() << " top and: " << botPoints.size() << " bottom" << std::endl;
-    // ALl processors must have a complete set of top and bottom points to create
-    // the top and bottom interpolation function
-    topCloud.pts.clear();
-    botCloud.pts.clear();
-    topCloudIndex.reset(new pointVector_kd_tree(
-            2, topCloud,
-            nanoflann::KDTreeSingleIndexAdaptorParams(10)) );
-    botCloudIndex.reset(new pointVector_kd_tree(
-            2, botCloud,
-            nanoflann::KDTreeSingleIndexAdaptorParams(10)) );
-
-
-    for (itTop = topPoints.begin(); itTop != topPoints.end(); ++itTop){
-        PointVector pid;
-        pid.x = itTop->second.first[0];
-        if (dim == 3){
-            pid.y = itTop->second.first[1];
-            pid.values.push_back(itTop->second.first[2]);
-        }
-        else if (dim == 2){
-            pid.y = 0;
-            pid.values.push_back(itTop->second.first[1]);
-        }
-        pid.values.push_back(itTop->second.second);
-        topCloud.pts.push_back(pid);
-    }
-    topCloudIndex->buildIndex();
-
-    for (itBot = botPoints.begin(); itBot != botPoints.end(); ++itBot){
-        PointVector pid;
-        pid.x = itBot->second[0];
-        if (dim == 3){
-            pid.y = itBot->second[1];
-            pid.values.push_back(itBot->second[2]);
-        }
-        else if (dim == 2){
-            pid.y = 0;
-            pid.values.push_back(itBot->second[1]);
-        }
-        botCloud.pts.push_back(pid);
-    }
-    botCloudIndex->buildIndex();
-    std::cout << "Rank " << my_rank << "done building trees" << std::endl;
-}
-
-
-template <int dim>
-void NPSAT<dim>::flag_cells_for_refinement(){
-    pcout << "Flag cells for refinement" << std::endl << std::flush;
-    MPI_Barrier(mpi_communicator);
-    Vector<float> estimated_error_per_cell (triangulation.n_active_cells());
-    KellyErrorEstimator<dim>::estimate(dof_handler,
-                                     QGauss<dim-1>(fe.degree+2),
-                                     {},
-                                     locally_relevant_solution,
-                                     estimated_error_per_cell);
-
-    parallel::distributed::GridRefinement::refine_and_coarsen_fixed_number (triangulation,
-                                             estimated_error_per_cell,
-                                             AQProps.refine_param.TopFraction,
-                                             AQProps.refine_param.BottomFraction);
-
-    typename parallel::distributed::Triangulation<dim>::active_cell_iterator
-    cell = triangulation.begin_active(),
-    endc = triangulation.end();
-    for (; cell!=endc; ++cell){
-        if (cell->is_locally_owned()){
-            double min_dim = cell->minimum_vertex_distance();
-            if (min_dim/2 < AQProps.refine_param.MinElementSize)
-                cell->clear_refine_flag();
-        }
-    }
-
-}
-
-template <int dim>
-void NPSAT<dim>::do_refinement(){
-    // first prepare the triangulation
-    triangulation.prepare_coarsening_and_refinement();
-
-    //prepare vertices for transfering
-    parallel::distributed::SolutionTransfer<dim, TrilinosWrappers::MPI::Vector>mesh_trans(mesh_dof_handler);
-    std::vector<const TrilinosWrappers::MPI::Vector *> x_fs_system (1);
-
-    x_fs_system[0] = &mesh_vertices;
-    mesh_trans.prepare_for_coarsening_and_refinement(x_fs_system);
-
-    std::cout << "Number of active cells Before: "
-              << triangulation.n_active_cells()
-              << std::endl;
-    // execute the actual refinement
-    triangulation.execute_coarsening_and_refinement ();
-
-    std::cout << "Number of active cells After: "
-              << triangulation.n_active_cells()
-              << std::endl;
-
-    //For the mesh
-    mesh_dof_handler.distribute_dofs(mesh_fe); // distribute the dofs again
-    mesh_locally_owned = mesh_dof_handler.locally_owned_dofs();
-    DoFTools::extract_locally_relevant_dofs (mesh_dof_handler, mesh_locally_relevant);
-
-    distributed_mesh_vertices.reinit(mesh_locally_owned, mpi_communicator);
-    distributed_mesh_vertices.compress(VectorOperation::insert);
-
-    std::vector<TrilinosWrappers::MPI::Vector *> mesh_tmp (1);
-    mesh_tmp[0] = &(distributed_mesh_vertices);
-
-    mesh_trans.interpolate (mesh_tmp);
-    //mesh_constraints.distribute(mesh_tmp[0]);
-    mesh_vertices.reinit (mesh_locally_owned, mesh_locally_relevant, mpi_communicator);
-    mesh_vertices = distributed_mesh_vertices;
-    pcout << "moving vertices " << std::endl << std::flush;
-    mesh_struct.move_vertices(mesh_dof_handler,
-                             mesh_vertices);
-
-}
-
-template <int dim>
-void NPSAT<dim>::do_refinement1(){
-    pcout << "Executing refinement... " << std::endl << std::flush;
-    MPI_Barrier(mpi_communicator);
-    std::vector<bool> locally_owned_vertices = triangulation.get_used_vertices();
-    {
-        // Create the boolean input of communicate_locally_moved_vertices method
-        // see implementation of GridTools::get_locally_owned_vertices in grid_tools.cc line 2172 (8.5.0)
-        typename parallel::distributed::Triangulation<dim>::active_cell_iterator
-        cell = triangulation.begin_active(),
-        endc = triangulation.end();
-        for (; cell!=endc; ++cell){
-            if (cell->is_artificial() ||
-                    (cell->is_ghost() && cell->subdomain_id() < triangulation.locally_owned_subdomain() )){
-                for (unsigned int v=0; v<GeometryInfo<dim>::vertices_per_cell; ++v)
-                    locally_owned_vertices[cell->vertex_index(v)] = false;
-
-            }
-        }
-    }
-
-    // Call the method before
-    triangulation.communicate_locally_moved_vertices(locally_owned_vertices);
-    //{
-    //    std::ofstream out ("RefA" + std::to_string(my_rank) + ".vtk");
-    //    GridOut grid_out;
-    //    grid_out.write_ucd(triangulation, out);
-    //}
-
-    {// Apply the opposite displacement
-        std::map<types::global_dof_index, bool> set_dof;
-        std::map<types::global_dof_index, bool>::iterator it_set;
-        typename DoFHandler<dim>::active_cell_iterator
-        cell = mesh_dof_handler.begin_active(),
-        endc = mesh_dof_handler.end();
-        for (; cell != endc; ++cell){
-            if (cell->is_locally_owned()){
-                for (unsigned int vertex_no = 0; vertex_no < GeometryInfo<dim>::vertices_per_cell; ++vertex_no){
-                    Point<dim> &v=cell->vertex(vertex_no);
-                    types::global_dof_index dof = cell->vertex_dof_index(vertex_no, 0);
-                    it_set = set_dof.find(dof);
-                    if (it_set == set_dof.end()){
-                        //std::cout << dof << ": " << v<< ", " << mesh_Offset_vertices(dof) << std::endl;
-                        v(dim-1) = v(dim-1) - mesh_Offset_vertices(dof);
-                        //std::cout << v << std::endl;
-                        set_dof[dof] = true;
-                    }
-                }
-            }
-        }
-    }
-    //{
-    //    std::ofstream out ("RefB" + std::to_string(my_rank) + ".vtk");
-    //    GridOut grid_out;
-    //    grid_out.write_ucd(triangulation, out);
-    //}
-    triangulation.communicate_locally_moved_vertices(locally_owned_vertices);
-
-
-    // now the mesh should consistent as when it was first created
-    // so we can hopefully refine it
-    triangulation.execute_coarsening_and_refinement();
-    //{
-    //    std::ofstream out ("RefC" + std::to_string(my_rank) + ".vtk");
-    //    GridOut grid_out;
-    //    grid_out.write_ucd(triangulation, out);
-    //}
 }
 
 template <int dim>

@@ -36,3 +36,8 @@ if(NPSAT_V2_REFERENCE)
   set_target_properties(v2_reader_probe PROPERTIES CXX_STANDARD ${NPSAT_CXX_STANDARD} CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
   deal_ii_setup_target(v2_reader_probe)
 endif()
+
+# Wire-format integrity needs no deal.II or MPI runtime.
+add_executable(ichnos_output_tests ichnos_output_tests.cc)
+set_target_properties(ichnos_output_tests PROPERTIES CXX_STANDARD 14 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+add_test(NAME ichnos_binary_readback COMMAND ichnos_output_tests ${CMAKE_CURRENT_BINARY_DIR}/ichnos_writer_test)

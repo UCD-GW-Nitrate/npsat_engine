@@ -87,3 +87,10 @@ well geometry/rates and stream rates; it does not run the HMFEM solver.
 The step-0 baseline comparison includes Float32 VTU precision tolerances. The
 reference was generated with GCC 9.3/deal.II 9.3/Open MPI 4.0.3. Aqua/GCC 5
 validation remains a deployment gate; archive its toolchain and results separately.
+
+## Ichnos export
+
+`ichnos.ini` exercises both ASCII and binary exports with eight Gauss points
+per cell. Run it from the repository root after creating the example output
+directory. The files are ready for Redist under the `ichnos_4redist_` prefix.
+See [the output contract and complete downstream test](../../Doc/ichnos_export.md).

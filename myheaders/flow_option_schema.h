@@ -17,11 +17,17 @@ inline void FlowOptions::declare_options() {
     add_double("h Radius for bottom", "FEM.BottomRadius", 1000);
     add_string("a Nxyz", "Discretization.Nxyz", "10,10,3");
     add_string("b Vertical discretization", "Discretization.Vertical", "");
-    add_int("c Initial Refinement", "Refinement.Initial", 0);
-    add_int("d Well Refinement", "Refinement.Wells", 0);
-    add_int("e Stream Refinement", "Refinement.Streams", 0);
-    add_int("f Top Refinement", "Refinement.Top", 0);
-    add_int("g Remaining Boundaries Refinement", "FEM.BoundaryRefinement", 0);
+    add_int("c Initial Refinement", "Refinement.Initial", 1);
+    add_int("d Well Refinement", "Refinement.Wells", 1);
+    add_int("e Stream Refinement", "Refinement.Streams", 1);
+    add_int("f Top Refinement", "Refinement.Top", 1);
+    // These controls are shared with the fixed-mesh v2 preparation stage.
+    add_int("Refinement.TopDepth", "Refinement.TopDepth", 1);
+    add_int("Refinement.Dirichlet", "Refinement.Dirichlet", 1);
+    add_int("Refinement.GHB", "Refinement.GHB", 1);
+    add_int("Refinement.Neumann", "Refinement.Neumann", 1);
+    add_double("Refinement.WellMinScreenLength", "Refinement.WellMinScreenLength", 0.5);
+    add_double("Refinement.WellMinScreenCellFraction", "Refinement.WellMinScreenCellFraction", 0.1);
     add_string("a Dirichlet file name", "BC.Dirichlet", "");
     add_string("a Hydraulic Conductivity KX", "Properties.Kxy", "");
     add_string("b Hydraulic Conductivity KY", "FEM.Ky", "");
@@ -38,10 +44,6 @@ inline void FlowOptions::declare_options() {
     add_double("b Solver tolerance", "Solver.System_tol", 1e-8);
     add_int("c Max iterations", "Solver.System_iterations", 1000);
     add_int("d Output details", "FEM.AMGDetails", 0);
-    add_int("a Max refinements iterations", "FEM.MaxRefinements", 0);
-    add_double("b Top fraction", "FEM.TopFraction", 0.15);
-    add_double("c Bottom fraction", "FEM.BottomFraction", 0.01);
-    add_double("d Minimum element size", "FEM.MinElementSize", 1.0);
     add_int("a Enable particle tracking", "Tracing.EnableParticleTracking", 0);
     add_int("a Tracking method", "Tracing.TrackingMethod", 3);
     add_double("b Step size", "Tracing.StepSize", 6);
@@ -72,6 +74,16 @@ inline void FlowOptions::declare_options() {
     add_int("i Print Average Velocity", "FEM.PrintAverageVelocity", 0);
     add_int("j Print GW Recharge", "FEM.PrintGwRecharge", 0);
     add_int("a Print initial mesh", "Output.Print_initial_mesh", 0);
+    add_int("Output.Print_mesh_with_prop", "Output.Print_mesh_with_prop", 0);
+    add_int("Output.Print_mesh_exit", "Output.Print_mesh_exit", 0);
+    // Shared velocity export keys (the graph is enabled by default, as in v2).
+    add_int("Output.Save_ichnos_data", "Output.Save_ichnos_data", 0);
+    add_string("Output.Ichnos_format", "Output.Ichnos_format", "ascii");
+    add_int("Output.Ichnos_points_per_cell", "Output.Ichnos_points_per_cell", 1);
+    add_int("Output.Ichnos_write_graph", "Output.Ichnos_write_graph", 1);
+    add_int("Output.Velocity_write_batch_size", "Output.Velocity_write_batch_size", 16);
+    add_int("Output.Ichnos_write_max_attempts", "Output.Ichnos_write_max_attempts", 3);
+    add_int("Output.Ichnos_write_retry_delay_seconds", "Output.Ichnos_write_retry_delay_seconds", 10);
     add_int("b Print free surface point cloud", "FEM.PrintFreeSurfacePointCloud", 0);
     add_double("c Domain Scale X", "FEM.DomainScaleX", 1000);
     add_double("d Domain Scale Z", "FEM.DomainScaleZ", 500);
